@@ -215,6 +215,25 @@ fn corrupt_page_is_skipped_and_reader_resyncs() {
 }
 
 #[test]
+fn continued_tail_after_a_gap_is_dropped() {
+    // A 70 000-byte packet spans two pages; a short packet follows on the
+    // second page. Without the first page, the tail of the long packet must
+    // be dropped, not returned as a packet of its own (RFC 7845 §3).
+    let big = vec![0x11u8; 70_000];
+    let mut out = Vec::new();
+    let mut writer = PageWriter::new(3);
+    writer.push(&mut out, &big, 10, false);
+    writer.push(&mut out, b"after", 20, false);
+    writer.flush(&mut out);
+
+    let (first, first_len) = Page::parse(&out).expect("first page");
+    assert!(!first.continued);
+    let packets: Vec<_> = PacketReader::new(&out[first_len..], 3).collect();
+    let datas: Vec<&[u8]> = packets.iter().map(|p| p.data.as_slice()).collect();
+    assert_eq!(datas, [b"after".as_slice()]);
+}
+
+#[test]
 fn garbage_prefix_is_skipped() {
     let mut data = vec![0xDEu8; 1000];
     let mut writer = PageWriter::new(9);

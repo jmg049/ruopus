@@ -1,5 +1,6 @@
 //! Ogg page parsing, packet reassembly, and page writing (RFC 3533 §5-6).
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -190,7 +191,7 @@ impl<'a> Iterator for PageReader<'a> {
 }
 
 /// Finds the next `OggS` offset in `data`.
-fn find_capture(data: &[u8]) -> Option<usize> {
+pub(crate) fn find_capture(data: &[u8]) -> Option<usize> {
     data.windows(4).position(|w| w == CAPTURE_PATTERN)
 }
 
@@ -208,17 +209,16 @@ pub struct OggPacket {
     pub completes_page: bool,
 }
 
-/// Reassembles the packets of **one** logical bitstream (selected by serial
-/// number) from a physical Ogg stream.
+/// Joins page bodies back into packets for one logical bitstream, carrying a
+/// packet that spans pages from one page to the next.
 ///
 /// Implements the continuity rules of RFC 3533 §5 and RFC 7845 §3: a packet
-/// spanning pages is dropped - never partially decoded - when the continued
+/// spanning pages is dropped, never returned in part, when the continued
 /// flag is missing, a sequence number is skipped, or the stream ends
-/// mid-packet.
-#[derive(Debug, Clone)]
-pub struct PacketReader<'a> {
-    pages: PageReader<'a>,
-    serial: u32,
+/// mid-packet. The leading segments of a continued page whose start was lost
+/// are dropped too.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PacketAssembler {
     /// Buffered partial packet continuing onto the next page.
     partial: Vec<u8>,
     /// Whether `partial` is valid (a lacing value of 255 ended the last page).
@@ -228,41 +228,26 @@ pub struct PacketReader<'a> {
     poisoned: bool,
     /// Last seen sequence number, for gap detection.
     last_sequence: Option<u32>,
-    /// Queue of packets completed on the current page.
-    ready: alloc::collections::VecDeque<OggPacket>,
 }
 
 /// Defensive cap on a single reassembled packet (16 MiB). Real Opus packets
 /// are ≤ 61 440 bytes (RFC 7845 §6); anything near this cap is garbage input.
 const MAX_PACKET_LEN: usize = 16 * 1024 * 1024;
 
-impl<'a> PacketReader<'a> {
-    /// Creates a reader for the logical bitstream identified by `serial`.
-    #[must_use]
-    pub fn new(data: &'a [u8], serial: u32) -> Self {
-        PacketReader {
-            pages: PageReader::new(data),
-            serial,
-            partial: Vec::new(),
-            have_partial: false,
-            poisoned: false,
-            last_sequence: None,
-            ready: alloc::collections::VecDeque::new(),
-        }
-    }
-
-    /// Splits one page's body into packets, honouring continuation state.
-    fn ingest(&mut self, page: &Page<'a>) {
-        // Sequence gap: anything buffered is unrecoverable (RFC 7845 §3).
+impl PacketAssembler {
+    /// Splits one page's body into packets, appending the completed ones to
+    /// `ready`.
+    pub(crate) fn ingest(&mut self, page: &Page<'_>, ready: &mut VecDeque<OggPacket>) {
         let consecutive = self
             .last_sequence
             .is_none_or(|prev| page.sequence == prev.wrapping_add(1));
         self.last_sequence = Some(page.sequence);
 
+        // With a sequence gap, a continued page without buffered state, or
+        // buffered state without a continued page, the buffered bytes and the
+        // continued tail cannot be joined (RFC 7845 §3).
+        let mut drop_tail = page.continued && (!consecutive || !self.have_partial);
         if !consecutive || page.continued != self.have_partial {
-            // Sequence gap, a continued first packet without matching state,
-            // or stale buffered state without a continued flag: whatever is
-            // buffered is unrecoverable (RFC 7845 §3).
             self.partial.clear();
             self.have_partial = false;
             self.poisoned = false;
@@ -274,6 +259,15 @@ impl<'a> PacketReader<'a> {
         let mut iter = page.segments.iter().peekable();
         while let Some(&lacing) = iter.next() {
             let len = usize::from(lacing);
+            let body = &page.body[offset..offset + len];
+            offset += len;
+            if drop_tail {
+                // Skip the tail of a packet whose start was lost.
+                if lacing < 255 {
+                    drop_tail = false;
+                }
+                continue;
+            }
             if self.partial.len() + len > MAX_PACKET_LEN {
                 // Defensive cap: drop the whole packet once it completes
                 // rather than surface a silently truncated one.
@@ -281,24 +275,22 @@ impl<'a> PacketReader<'a> {
                 self.partial.clear();
             }
             if !self.poisoned {
-                self.partial.extend_from_slice(&page.body[offset..offset + len]);
+                self.partial.extend_from_slice(body);
             }
-            offset += len;
             self.have_partial = true;
 
             if lacing < 255 {
-                // Packet complete.
                 let data = core::mem::take(&mut self.partial);
                 let poisoned = core::mem::take(&mut self.poisoned);
                 self.have_partial = false;
                 if !poisoned {
-                    self.ready.push_back(OggPacket {
+                    ready.push_back(OggPacket {
                         data,
                         granule_position: NO_GRANULE,
                         eos: page.eos,
                         completes_page: iter.peek().is_none(),
                     });
-                    last_complete_idx = Some(self.ready.len() - 1);
+                    last_complete_idx = Some(ready.len() - 1);
                 }
             }
         }
@@ -306,12 +298,38 @@ impl<'a> PacketReader<'a> {
         // The page's granule position belongs to the last packet completed on
         // it (RFC 7845 §4).
         if let Some(idx) = last_complete_idx {
-            self.ready[idx].granule_position = page.granule_position;
+            ready[idx].granule_position = page.granule_position;
         }
     }
 }
 
-impl<'a> Iterator for PacketReader<'a> {
+/// Reassembles the packets of **one** logical bitstream (selected by serial
+/// number) from a physical Ogg stream held in memory.
+///
+/// See [`PacketAssembler`] for the continuity rules applied.
+#[derive(Debug, Clone)]
+pub struct PacketReader<'a> {
+    pages: PageReader<'a>,
+    serial: u32,
+    assembler: PacketAssembler,
+    /// Queue of packets completed on the current page.
+    ready: VecDeque<OggPacket>,
+}
+
+impl<'a> PacketReader<'a> {
+    /// Creates a reader for the logical bitstream identified by `serial`.
+    #[must_use]
+    pub fn new(data: &'a [u8], serial: u32) -> Self {
+        PacketReader {
+            pages: PageReader::new(data),
+            serial,
+            assembler: PacketAssembler::default(),
+            ready: VecDeque::new(),
+        }
+    }
+}
+
+impl Iterator for PacketReader<'_> {
     type Item = OggPacket;
 
     fn next(&mut self) -> Option<OggPacket> {
@@ -320,7 +338,7 @@ impl<'a> Iterator for PacketReader<'a> {
                 return Some(pkt);
             }
             let page = self.pages.find(|p| p.serial == self.serial)?;
-            self.ingest(&page);
+            self.assembler.ingest(&page, &mut self.ready);
         }
     }
 }

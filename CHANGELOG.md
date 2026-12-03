@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Ogg packet reading drops the tail of a packet whose first page is lost, instead of returning that tail as a packet of its own
 - Docs now match the code: the encoder complexity default is 10 (the Rust docs said 5), NumPy 1.22 is the minimum (the install guide said 1.24), and the Python wheels are built per Python version, not abi3 (a `pyproject.toml` comment said abi3)
 
 ## v0.1.2
