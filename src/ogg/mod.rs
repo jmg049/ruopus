@@ -11,12 +11,19 @@
 //!   reconstruction, duration) and [`OggOpusWriter`] (conformant page layout: ID header alone on the BOS page, comment
 //!   header finishing its page, granule positions accumulated from packet TOC durations).
 //!
-//! Both operate on in-memory byte slices, keeping the module `no_std` +
-//! `alloc`; std I/O adapters belong to higher-level crates.
+//! Both operate on in-memory byte slices and build without `std`. With the
+//! `std` feature, the streaming types read from any `std::io::Read` one page at
+//! a time, seek by granule position over `Read + Seek`, and write to any
+//! `std::io::Write`: [`OggOpusStreamReader`] (packets), [`OggOpusStreamDecoder`]
+//! (PCM, with seeking) and [`OggOpusStreamWriter`].
 
 mod crc;
 mod opus;
 mod page;
+#[cfg(feature = "std")]
+mod stream;
 
 pub use opus::{AudioPacket, ChannelMapping, OggOpusError, OggOpusReader, OggOpusWriter, OpusHead, OpusTags};
 pub use page::{CAPTURE_PATTERN, NO_GRANULE, OggError, OggPacket, PacketReader, Page, PageReader, PageWriter};
+#[cfg(feature = "std")]
+pub use stream::{DEFAULT_PREROLL_48K, OggOpusStreamDecoder, OggOpusStreamReader, OggOpusStreamWriter, OggStreamError};

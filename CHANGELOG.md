@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Streaming Ogg Opus (needs the `std` feature). `OggOpusStreamDecoder` decodes from any `std::io::Read` one page at a time, with the same output as `decode_ogg_opus`. Over `Read + Seek` it also gives the length in frames (`duration`) and seeks to any PCM frame (`seek`). A seek finds the page by bisecting the file, then decodes 80 ms of pre-roll before the target. `seek_with_preroll` sets a longer pre-roll. `OggOpusStreamReader` gives packets with granule positions, and can seek to a granule position. `OggOpusStreamWriter` writes pages to any `std::io::Write` as they fill, with the same bytes as `OggOpusWriter`. Errors use the new `OggStreamError`
 ### Fixed
 
 - Ogg packet reading drops the tail of a packet whose first page is lost, instead of returning that tail as a packet of its own

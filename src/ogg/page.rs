@@ -120,8 +120,22 @@ impl<'a> Page<'a> {
             return Err(OggError::BadCrc);
         }
 
+        Ok((Self::from_valid(data, segments, &data[body_start..total]), total))
+    }
+
+    /// Builds a page from the bytes of one page that [`parse`](Self::parse)
+    /// has already accepted.
+    #[cfg(feature = "std")]
+    pub(crate) fn from_valid_bytes(data: &'a [u8]) -> Self {
+        let body_start = HEADER_LEN + usize::from(data[26]);
+        Self::from_valid(data, &data[HEADER_LEN..body_start], &data[body_start..])
+    }
+
+    /// Builds a page from header bytes, segment table and body that
+    /// [`parse`](Self::parse) has already checked.
+    fn from_valid(data: &'a [u8], segments: &'a [u8], body: &'a [u8]) -> Self {
         let flags = data[5];
-        Ok((
+        {
             Page {
                 continued: flags & 0x01 != 0,
                 bos: flags & 0x02 != 0,
@@ -132,10 +146,15 @@ impl<'a> Page<'a> {
                 serial: u32::from_le_bytes([data[14], data[15], data[16], data[17]]),
                 sequence: u32::from_le_bytes([data[18], data[19], data[20], data[21]]),
                 segments,
-                body: &data[body_start..total],
-            },
-            total,
-        ))
+                body,
+            }
+        }
+    }
+
+    /// The number of bytes the page occupies in the stream.
+    #[must_use]
+    pub const fn byte_len(&self) -> usize {
+        HEADER_LEN + self.segments.len() + self.body.len()
     }
 }
 
@@ -235,6 +254,15 @@ pub(crate) struct PacketAssembler {
 const MAX_PACKET_LEN: usize = 16 * 1024 * 1024;
 
 impl PacketAssembler {
+    /// Forgets any partial packet and the sequence history, as after a seek.
+    #[cfg(feature = "std")]
+    pub(crate) fn reset(&mut self) {
+        self.partial.clear();
+        self.have_partial = false;
+        self.poisoned = false;
+        self.last_sequence = None;
+    }
+
     /// Splits one page's body into packets, appending the completed ones to
     /// `ready`.
     pub(crate) fn ingest(&mut self, page: &Page<'_>, ready: &mut VecDeque<OggPacket>) {
@@ -306,7 +334,10 @@ impl PacketAssembler {
 /// Reassembles the packets of **one** logical bitstream (selected by serial
 /// number) from a physical Ogg stream held in memory.
 ///
-/// See [`PacketAssembler`] for the continuity rules applied.
+/// Implements the continuity rules of RFC 3533 §5 and RFC 7845 §3: a packet
+/// spanning pages is dropped, never returned in part, when the continued
+/// flag is missing, a sequence number is skipped, or the stream ends
+/// mid-packet.
 #[derive(Debug, Clone)]
 pub struct PacketReader<'a> {
     pages: PageReader<'a>,

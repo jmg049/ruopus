@@ -430,7 +430,7 @@ impl<'a> OggOpusReader<'a> {
             }
 
             // Gather packets up to (and including) the next page anchor.
-            let mut group: alloc::vec::Vec<OggPacket> = alloc::vec::Vec::new();
+            let mut group: Vec<OggPacket> = Vec::new();
             for pkt in self.packets.by_ref() {
                 let anchored = pkt.granule_position != NO_GRANULE;
                 group.push(pkt);
@@ -438,46 +438,56 @@ impl<'a> OggOpusReader<'a> {
                     break;
                 }
             }
-            let anchor = group.last()?.granule_position;
-            if anchor != NO_GRANULE {
-                // Walk backward from the anchor assigning positions.
-                let mut pos = anchor;
-                let mut positions: alloc::vec::Vec<u64> = group
-                    .iter()
-                    .rev()
-                    .map(|p| {
-                        let this = pos;
-                        pos = pos.saturating_sub(packet_samples_48k(&p.data).unwrap_or(0));
-                        this
-                    })
-                    .collect();
-                positions.reverse();
-                for (pkt, granule_position) in group.into_iter().zip(positions) {
-                    self.queue.push_back(AudioPacket {
-                        data: pkt.data,
-                        granule_position,
-                        eos: pkt.eos,
-                    });
-                }
-            } else {
-                // Truncated stream with no final anchor: best-effort forward
-                // continuation from the last resolved position.
-                let mut pos = self.last_position;
-                for pkt in group {
-                    pos += packet_samples_48k(&pkt.data).unwrap_or(0);
-                    self.queue.push_back(AudioPacket {
-                        data: pkt.data,
-                        granule_position: pos,
-                        eos: pkt.eos,
-                    });
-                }
-            }
+            group.last()?;
+            resolve_group(group, self.last_position, &mut self.queue);
+        }
+    }
+}
+
+/// Gives each packet of `group` its end granule position and appends it to
+/// `queue`.
+///
+/// `group` holds the packets up to and including the next one that ends a
+/// page with a granule position (its anchor). Positions are worked out
+/// backward from that anchor using each packet's TOC duration (RFC 7845 §4).
+/// A group with no anchor (a cut-off stream) counts forward from
+/// `last_position`, the end position of the packet before the group.
+pub(crate) fn resolve_group(group: Vec<OggPacket>, last_position: u64, queue: &mut VecDeque<AudioPacket>) {
+    let anchor = group.last().map_or(NO_GRANULE, |p| p.granule_position);
+    if anchor != NO_GRANULE {
+        let mut pos = anchor;
+        let mut positions: Vec<u64> = group
+            .iter()
+            .rev()
+            .map(|p| {
+                let this = pos;
+                pos = pos.saturating_sub(packet_samples_48k(&p.data).unwrap_or(0));
+                this
+            })
+            .collect();
+        positions.reverse();
+        for (pkt, granule_position) in group.into_iter().zip(positions) {
+            queue.push_back(AudioPacket {
+                data: pkt.data,
+                granule_position,
+                eos: pkt.eos,
+            });
+        }
+    } else {
+        let mut pos = last_position;
+        for pkt in group {
+            pos = pos.saturating_add(packet_samples_48k(&pkt.data).unwrap_or(0));
+            queue.push_back(AudioPacket {
+                data: pkt.data,
+                granule_position: pos,
+                eos: pkt.eos,
+            });
         }
     }
 }
 
 /// The number of 48 kHz samples an Opus packet decodes to, from its TOC.
-fn packet_samples_48k(packet: &[u8]) -> Option<u64> {
+pub(crate) fn packet_samples_48k(packet: &[u8]) -> Option<u64> {
     let toc = Toc::new(*packet.first()?);
     let per_frame = toc.frame_size().samples_per_channel_48k() as u64;
     let frames = match toc.frame_count_code() {

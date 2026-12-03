@@ -577,10 +577,12 @@ impl std::error::Error for OggDecodeError {}
 /// `OpusHead` output gain. Returns interleaved 48 kHz f32 and the parsed
 /// header.
 ///
+/// To decode a file without holding all of it in memory, or to seek in it,
+/// use [`OggOpusStreamDecoder`](crate::ogg::OggOpusStreamDecoder).
+///
 /// # Errors
 ///
-/// See [`OggDecodeError`]. Only channel mapping family 0 (mono/stereo) is
-/// supported until a multistream decoder exists.
+/// See [`OggDecodeError`].
 pub fn decode_ogg_opus(data: &[u8]) -> Result<(Vec<f32>, crate::ogg::OpusHead), OggDecodeError> {
     use crate::ogg::OggOpusReader;
 
@@ -588,33 +590,12 @@ pub fn decode_ogg_opus(data: &[u8]) -> Result<(Vec<f32>, crate::ogg::OpusHead), 
     let head = reader.head().clone();
     let channels = usize::from(head.channel_count);
 
-    enum AnyDecoder {
-        Single(alloc::boxed::Box<OpusDecoder>),
-        Multi(crate::multistream::MultistreamDecoder),
-    }
-    let mut decoder = match &head.channel_mapping {
-        crate::ogg::ChannelMapping::Family0 => AnyDecoder::Single(alloc::boxed::Box::new(OpusDecoder::new(channels))),
-        crate::ogg::ChannelMapping::Table {
-            stream_count,
-            coupled_count,
-            mapping,
-            ..
-        } => AnyDecoder::Multi(crate::multistream::MultistreamDecoder::with_rate(
-            48_000,
-            usize::from(*stream_count),
-            usize::from(*coupled_count),
-            mapping,
-        )),
-    };
+    let mut decoder = OggChannelDecoder::new(&head);
 
     let mut pcm: Vec<f32> = Vec::new();
     let mut final_granule = 0u64;
     while let Some(pkt) = reader.next() {
-        let frame = match &mut decoder {
-            AnyDecoder::Single(d) => d.decode_packet(&pkt.data),
-            AnyDecoder::Multi(d) => d.decode_packet(&pkt.data),
-        };
-        pcm.extend(frame.map_err(OggDecodeError::Packet)?);
+        pcm.extend(decoder.decode_packet(&pkt.data).map_err(OggDecodeError::Packet)?);
         final_granule = pkt.granule_position;
     }
 
@@ -625,13 +606,57 @@ pub fn decode_ogg_opus(data: &[u8]) -> Result<(Vec<f32>, crate::ogg::OpusHead), 
     pcm.truncate(total * channels);
 
     // Output gain, Q7.8 dB.
-    if head.output_gain_q8 != 0 {
-        let gain = libm_exp10(f64::from(head.output_gain_q8) / (20.0 * 256.0)) as f32;
+    if let Some(gain) = output_gain(&head) {
         for v in &mut pcm {
             *v *= gain;
         }
     }
     Ok((pcm, head))
+}
+
+/// The decoder an Ogg Opus stream needs: a plain decoder for channel mapping
+/// family 0, a multistream decoder otherwise.
+pub(crate) enum OggChannelDecoder {
+    /// Family 0: mono or stereo.
+    Single(alloc::boxed::Box<OpusDecoder>),
+    /// Any family with a mapping table.
+    Multi(crate::multistream::MultistreamDecoder),
+}
+
+impl OggChannelDecoder {
+    /// A fresh 48 kHz decoder for the stream `head` describes.
+    pub(crate) fn new(head: &crate::ogg::OpusHead) -> Self {
+        match &head.channel_mapping {
+            crate::ogg::ChannelMapping::Family0 => Self::Single(alloc::boxed::Box::new(OpusDecoder::new(usize::from(
+                head.channel_count,
+            )))),
+            crate::ogg::ChannelMapping::Table {
+                stream_count,
+                coupled_count,
+                mapping,
+                ..
+            } => Self::Multi(crate::multistream::MultistreamDecoder::with_rate(
+                48_000,
+                usize::from(*stream_count),
+                usize::from(*coupled_count),
+                mapping,
+            )),
+        }
+    }
+
+    /// Decodes one packet to interleaved 48 kHz f32.
+    pub(crate) fn decode_packet(&mut self, data: &[u8]) -> Result<Vec<f32>, PacketError> {
+        match self {
+            Self::Single(d) => d.decode_packet(data),
+            Self::Multi(d) => d.decode_packet(data),
+        }
+    }
+}
+
+/// The linear factor for the `OpusHead` output gain (Q7.8 dB), or `None` when
+/// the gain is zero.
+pub(crate) fn output_gain(head: &crate::ogg::OpusHead) -> Option<f32> {
+    (head.output_gain_q8 != 0).then(|| libm_exp10(f64::from(head.output_gain_q8) / (20.0 * 256.0)) as f32)
 }
 
 /// `10^x`.

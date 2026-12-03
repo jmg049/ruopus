@@ -61,6 +61,22 @@ let (pcm, head) = ruopus::decode_ogg_opus(&bytes)?;
 let ogg = ruopus::encode_ogg_opus(&pcm, 2, 96_000);
 ```
 
+```rust
+// Stream an Ogg Opus file one page at a time, and seek in it.
+use ruopus::ogg::OggOpusStreamDecoder;
+
+let file = std::io::BufReader::new(std::fs::File::open("speech.opus")?);
+let mut dec = OggOpusStreamDecoder::new(file)?;
+dec.seek(48_000)?; // PCM frame 48 000: one second in
+let mut buf = vec![0.0f32; 4800 * dec.channels()];
+while dec.read_frames(&mut buf)? > 0 {
+    // buf holds interleaved 48 kHz f32
+}
+```
+
+`OggOpusStreamReader` gives packets instead of PCM, and `OggOpusStreamWriter`
+writes pages to any `std::io::Write` as they fill.
+
 ## Python
 
 Install from [PyPI](https://pypi.org/project/ruopus/):
