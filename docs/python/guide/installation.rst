@@ -5,7 +5,7 @@ Requirements
 ------------
 
 - Python 3.9 or higher
-- NumPy 1.24 or higher
+- NumPy 1.22 or higher
 
 Install from PyPI
 -----------------

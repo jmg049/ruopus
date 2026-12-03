@@ -389,7 +389,7 @@ impl OpusEncoder {
     }
 
     /// Sets the encode complexity 0-10 (`OPUS_SET_COMPLEXITY`), clamped. Higher
-    /// is better quality and slower; the default is 5. At complexity 0
+    /// is better quality and slower; the default is 10. At complexity 0
     /// the encoder skips the deepest analysis (the
     /// CELT pre-filter pitch search, tf analysis, spreading; the deepest SILK
     /// pitch search).

@@ -134,8 +134,8 @@ All encoder properties are writable; changes take effect on the next frame:
    # Enable DTX to suppress silent frames
    enc.dtx = True
 
-   # Bump complexity for a batch-encode job
-   enc.complexity = 10
+   # Lower complexity to save CPU (the default is 10)
+   enc.complexity = 5
 
 Next Steps
 ----------

@@ -52,7 +52,8 @@ test = ["pytest>=7.4.0", "numpy>=1.22"]
 
 [tool.maturin]
 # Build the extension with the `python` feature on top of the crate defaults;
-# `extension-module` and `abi3-py39` ride along via that feature (see Cargo.toml).
+# `extension-module` rides along via that feature (see Cargo.toml). Wheels are
+# built per Python version, not abi3.
 features = ["python"]
 # The compiled extension is private (`ruopus._ruopus`); `python/ruopus/` is the
 # public package that re-exports it, so Python users never see Rust code or a
