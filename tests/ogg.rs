@@ -1,6 +1,14 @@
 //! Ogg container tests: page round-trips, reassembly edge cases mandated by
 //! RFC 3533/7845, and interop against a real libopus/ffmpeg-produced file.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    reason = "tests may panic on failure"
+)]
+
 use ruopus::ogg::{
     NO_GRANULE, OggOpusError, OggOpusReader, OggOpusWriter, OpusHead, OpusTags, PacketReader, Page, PageReader,
     PageWriter,
@@ -80,7 +88,7 @@ fn fake_packet(len: usize, fill: u8) -> Vec<u8> {
 
 #[test]
 fn ogg_opus_write_read_round_trip() {
-    let head = OpusHead::family0(1, 312, 48_000);
+    let head = OpusHead::try_family0(1, 312, 48_000).unwrap();
     let mut tags = OpusTags {
         vendor: b"ruopus test".to_vec(),
         comments: Vec::new(),
@@ -92,7 +100,7 @@ fn ogg_opus_write_read_round_trip() {
 
     let mut writer = OggOpusWriter::new(&head, &tags, 0x00DD_BA11);
     for (i, p) in packets.iter().enumerate() {
-        writer.push(p, i == packets.len() - 1);
+        writer.try_push(p, i == packets.len() - 1).unwrap();
     }
     let file = writer.finish();
 
@@ -118,13 +126,13 @@ fn ogg_opus_write_read_round_trip() {
 
 #[test]
 fn push_final_sets_the_end_granule() {
-    let head = OpusHead::family0(1, 312, 48_000);
+    let head = OpusHead::try_family0(1, 312, 48_000).unwrap();
     let tags = OpusTags::default();
     let packets: Vec<Vec<u8>> = (0..3).map(|i| fake_packet(30, i as u8)).collect();
 
     let mut writer = OggOpusWriter::new(&head, &tags, 5);
-    writer.push(&packets[0], false);
-    writer.push(&packets[1], false);
+    writer.try_push(&packets[0], false).unwrap();
+    writer.try_push(&packets[1], false).unwrap();
     // The final packet covers granules 1920..=2880.
     assert_eq!(writer.push_final(&packets[2], 1919), Err(OggOpusError::InvalidGranule));
     assert_eq!(writer.push_final(&packets[2], 2881), Err(OggOpusError::InvalidGranule));
@@ -142,10 +150,10 @@ fn push_final_sets_the_end_granule() {
 
 #[test]
 fn header_pages_are_laid_out_per_rfc7845() {
-    let head = OpusHead::family0(2, 0, 44_100);
+    let head = OpusHead::try_family0(2, 0, 44_100).unwrap();
     let tags = OpusTags::default();
     let mut writer = OggOpusWriter::new(&head, &tags, 7);
-    writer.push(&fake_packet(10, 0xAB), true);
+    writer.try_push(&fake_packet(10, 0xAB), true).unwrap();
     let file = writer.finish();
 
     let pages: Vec<_> = PageReader::new(&file).collect();
@@ -287,7 +295,7 @@ fn hostile_tags_header_is_rejected_without_allocation_blowup() {
 
 #[test]
 fn opus_head_round_trips_all_families() {
-    let family0 = OpusHead::family0(2, 3840, 44_100);
+    let family0 = OpusHead::try_family0(2, 3840, 44_100).unwrap();
     assert_eq!(OpusHead::parse(&family0.to_bytes()).expect("valid"), family0);
 
     let surround = OpusHead {
@@ -308,7 +316,7 @@ fn opus_head_round_trips_all_families() {
     assert_eq!(parsed.channel_mapping.stream_count(), 4);
 
     // Family 0 with more than 2 channels is invalid.
-    let mut bad = OpusHead::family0(2, 0, 0).to_bytes();
+    let mut bad = OpusHead::try_family0(2, 0, 0).unwrap().to_bytes();
     bad[9] = 3;
     assert!(OpusHead::parse(&bad).is_err());
 }
@@ -341,7 +349,7 @@ fn decodes_a_real_ogg_opus_file_end_to_end() {
         use ruopus::OpusDecoder;
         use ruopus::ogg::OggOpusReader;
         let mut reader = OggOpusReader::new(&data).expect("container");
-        let mut decoder = OpusDecoder::new(1);
+        let mut decoder = OpusDecoder::try_with_rate(48_000, 1).unwrap();
         let mut i = 0;
         while let Some(pkt) = reader.next() {
             let _ = decoder.decode_packet(&pkt.data).expect("packet");

@@ -36,7 +36,7 @@
 mod decoder;
 mod encoder;
 
-pub use decoder::RangeDecoder;
+pub use decoder::{RangeDecoder, RangeDecoderError};
 pub use encoder::{RangeEncoder, RangeEncoderError};
 
 /// Number of bits in a coder symbol (one byte). RFC 6716 §4.1.

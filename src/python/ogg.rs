@@ -126,6 +126,14 @@ impl From<crate::ogg::OpusHead> for OpusHead {
 /// bytes
 ///     A complete Ogg Opus file. It decodes back to exactly as many frames as
 ///     ``pcm`` holds.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If ``channels`` is not 1 or 2, or ``pcm`` is not a whole number of
+///     frames.
+/// EncodeError
+///     If a frame cannot be coded.
 #[pyfunction]
 #[pyo3(signature = (pcm: "numpy.typing.NDArray[numpy.float32]", channels, bitrate))]
 pub fn encode_ogg_opus<'py>(
@@ -135,7 +143,7 @@ pub fn encode_ogg_opus<'py>(
     bitrate: u32,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let pcm = borrow_interleaved_f32(&pcm, channels)?;
-    let out = py.detach(|| crate::encoder::encode_ogg_opus(&pcm, channels, bitrate));
+    let out = py.detach(|| crate::encoder::try_encode_ogg_opus(&pcm, channels, bitrate))?;
     Ok(PyBytes::new(py, &out))
 }
 

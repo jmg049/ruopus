@@ -47,7 +47,8 @@ impl OpusDecoder {
             ));
         }
         Ok(Self {
-            inner: crate::decoder::OpusDecoder::with_rate(sample_rate, channels),
+            inner: crate::decoder::OpusDecoder::try_with_rate(sample_rate, channels)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
             channels,
             sample_rate,
         })
@@ -137,16 +138,22 @@ impl OpusDecoder {
     /// Parameters
     /// ----------
     /// frame_size : int
-    ///     Samples per channel to conceal, corresponding to 2.5-60 ms at the
-    ///     output sample rate.
+    ///     Samples per channel to conceal at the output sample rate: a whole
+    ///     number of 2.5 ms steps, at most 120 ms.
     ///
     /// Returns
     /// -------
     /// numpy.ndarray
     ///     Shape ``(frames, channels)``, dtype ``float32``.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If ``frame_size`` is not a whole number of 2.5 ms steps, or is
+    ///     longer than 120 ms.
     #[pyo3(signature = (frame_size) -> "numpy.typing.NDArray[numpy.float32]")]
     fn decode_lost<'py>(&mut self, py: Python<'py>, frame_size: usize) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let pcm = py.detach(|| self.inner.decode_lost(frame_size));
+        let pcm = py.detach(|| self.inner.try_decode_lost(frame_size))?;
         interleaved_f32_to_numpy(py, pcm, self.channels)
     }
 
@@ -162,7 +169,8 @@ impl OpusDecoder {
     /// data : bytes
     ///     The *next* received packet, whose FEC data reconstructs the lost one.
     /// frame_size : int
-    ///     Samples per channel of the lost frame to recover.
+    ///     Samples per channel of the lost frame to recover: a whole number of
+    ///     2.5 ms steps at the output sample rate, at most 120 ms.
     ///
     /// Returns
     /// -------
@@ -173,6 +181,9 @@ impl OpusDecoder {
     /// ------
     /// PacketError
     ///     If the packet violates RFC 6716 framing.
+    /// ValueError
+    ///     If ``frame_size`` is not a whole number of 2.5 ms steps, or is
+    ///     longer than 120 ms.
     #[pyo3(signature = (data, frame_size) -> "numpy.typing.NDArray[numpy.float32]")]
     fn decode_fec<'py>(
         &mut self,

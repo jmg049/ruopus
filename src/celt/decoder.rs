@@ -28,9 +28,19 @@ use super::plc::{
 use super::rate::{BITRES, compute_allocation, init_caps};
 use super::tables::WINDOW120;
 use super::vq::Spread;
+use crate::decoder::ConfigError;
 #[cfg(not(feature = "std"))]
 use crate::float::FloatExt;
+use crate::packet::PacketError;
 use crate::range::RangeDecoder;
+
+/// The `lm` (log2 of the number of 2.5 ms blocks) of a CELT frame of
+/// `frame_size` samples at 48 kHz.
+fn lm_for(frame_size: usize) -> Result<usize, PacketError> {
+    (0..=3)
+        .find(|&lm| SHORT_MDCT_SIZE << lm == frame_size)
+        .ok_or(PacketError::InvalidFrameSize)
+}
 
 /// Synthesis history length (`DECODE_BUFFER_SIZE`).
 const DECODE_BUFFER_SIZE: usize = 2048;
@@ -118,29 +128,32 @@ pub struct CeltDecoder {
 }
 
 impl CeltDecoder {
-    /// Creates a decoder producing `channels` output channels (1 or 2).
+    /// Creates a decoder producing `channels` (1 or 2) at `fs_hz`
+    /// (48/24/16/12/8 kHz).
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `channels` is not 1 or 2.
-    #[must_use]
-    pub fn new(channels: usize) -> Self {
-        Self::with_rate(channels, 48_000)
+    /// [`ConfigError::InvalidChannels`] unless `channels` is 1 or 2, and
+    /// [`ConfigError::InvalidSampleRate`] for any other rate.
+    pub fn try_with_rate(channels: usize, fs_hz: u32) -> Result<Self, ConfigError> {
+        if channels != 1 && channels != 2 {
+            return Err(ConfigError::InvalidChannels);
+        }
+        if !matches!(fs_hz, 48_000 | 24_000 | 16_000 | 12_000 | 8_000) {
+            return Err(ConfigError::InvalidSampleRate);
+        }
+        Ok(Self::fresh(channels, (48_000 / fs_hz) as usize))
     }
 
-    /// Creates a decoder producing output at `fs_hz`
-    /// (48/24/16/12/8 kHz; `celt_decoder_init` + `resampling_factor`).
-    ///
-    /// # Panics
-    ///
-    /// Panics on unsupported rates or channel counts.
-    #[must_use]
-    pub fn with_rate(channels: usize, fs_hz: u32) -> Self {
-        assert!(
-            matches!(fs_hz, 48_000 | 24_000 | 16_000 | 12_000 | 8_000),
-            "unsupported CELT output rate"
-        );
-        assert!(channels == 1 || channels == 2, "CELT supports 1 or 2 channels");
+    /// Returns the decoder to the state [`try_with_rate`](Self::try_with_rate)
+    /// gives, keeping its channel count and output rate.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::fresh(self.channels, self.downsample);
+    }
+
+    /// A decoder in its initial state, for checked `channels` and
+    /// `downsample`.
+    fn fresh(channels: usize, downsample: usize) -> Self {
         CeltDecoder {
             channels,
             decode_mem: vec![vec![0.0; DECODE_BUFFER_SIZE + OVERLAP]; channels],
@@ -161,7 +174,7 @@ impl CeltDecoder {
             last_pitch_index: 0,
             plc_lpc: [[0.0; CELT_LPC_ORDER]; 2],
             prefilter_and_fold: false,
-            downsample: (48_000 / fs_hz) as usize,
+            downsample,
             mdct: MdctLookup::new(1920),
         }
     }
@@ -181,13 +194,12 @@ impl CeltDecoder {
     /// Returns interleaved f32 PCM in `[-1, 1]`, `frame_size * channels`
     /// samples.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `frame_size` is not 120, 240, 480 or 960 - the Opus layer
-    /// guarantees this from the TOC.
+    /// [`PacketError::InvalidFrameSize`] if `frame_size` is not 120, 240, 480
+    /// or 960. Nothing is read from `dec` and the decoder is unchanged then.
     #[allow(clippy::too_many_arguments, reason = "mirrors the reference decode sequence")]
-    #[must_use]
-    pub fn decode_frame(
+    pub fn try_decode_frame(
         &mut self,
         dec: &mut RangeDecoder,
         frame_bytes: usize,
@@ -195,12 +207,26 @@ impl CeltDecoder {
         stream_channels: usize,
         start: usize,
         end: usize,
+    ) -> Result<Vec<f32>, PacketError> {
+        let lm = lm_for(frame_size)?;
+        Ok(self.decode_frame_lm(dec, frame_bytes, frame_size, lm, stream_channels, start, end))
+    }
+
+    /// [`try_decode_frame`](Self::try_decode_frame) for a checked frame
+    /// size, `frame_size == 120 << lm`.
+    #[allow(clippy::too_many_arguments, reason = "mirrors the reference decode sequence")]
+    fn decode_frame_lm(
+        &mut self,
+        dec: &mut RangeDecoder,
+        frame_bytes: usize,
+        frame_size: usize,
+        lm: usize,
+        stream_channels: usize,
+        start: usize,
+        end: usize,
     ) -> Vec<f32> {
         let cc = self.channels;
         let c = stream_channels;
-        let lm = (0..=3)
-            .find(|&lm| SHORT_MDCT_SIZE << lm == frame_size)
-            .expect("frame size must be 120/240/480/960");
         let m = 1usize << lm;
         let n = frame_size;
         let eff_end = end.min(NB_EBANDS);
@@ -527,24 +553,27 @@ impl CeltDecoder {
         pcm
     }
 
-    /// Conceals one lost frame of `frame_size` samples
-    /// per channel, returning interleaved PCM like
-    /// [`decode_frame`](Self::decode_frame).
+    /// Conceals one lost frame of `frame_size` samples per channel, returning
+    /// interleaved PCM like [`try_decode_frame`](Self::try_decode_frame).
     ///
     /// Short losses extrapolate the last pitch period in the excitation
     /// domain; long losses (or losses before two good frames) fade to
     /// comfort noise shaped by the long-term band energies. PLC output is
-    /// not normative - this mirrors the reference float build.
+    /// not normative; this mirrors the reference float build.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `frame_size` is not 120, 240, 480 or 960.
-    #[must_use]
-    pub fn decode_lost(&mut self, frame_size: usize, start: usize, end: usize) -> Vec<f32> {
+    /// [`PacketError::InvalidFrameSize`] if `frame_size` is not 120, 240, 480
+    /// or 960. The decoder is unchanged then.
+    pub fn try_decode_lost(&mut self, frame_size: usize, start: usize, end: usize) -> Result<Vec<f32>, PacketError> {
+        let lm = lm_for(frame_size)?;
+        Ok(self.decode_lost_lm(frame_size, lm, start, end))
+    }
+
+    /// [`try_decode_lost`](Self::try_decode_lost) for a checked frame size,
+    /// `frame_size == 120 << lm`.
+    fn decode_lost_lm(&mut self, frame_size: usize, lm: usize, start: usize, end: usize) -> Vec<f32> {
         let cc = self.channels;
-        let lm = (0..=3)
-            .find(|&lm| SHORT_MDCT_SIZE << lm == frame_size)
-            .expect("frame size must be 120/240/480/960");
         let n = frame_size;
         let eff_end = start.max(end.min(NB_EBANDS));
         let loss_duration = self.loss_duration;
@@ -1012,12 +1041,14 @@ mod tests {
         for lm in 0..4usize {
             for (cc, c) in [(1usize, 1usize), (2, 2), (2, 1)] {
                 for fill in [0x00u8, 0xA5, 0xFF] {
-                    let mut decoder = CeltDecoder::new(cc);
+                    let mut decoder = CeltDecoder::try_with_rate(cc, 48_000).unwrap();
                     let frame_size = 120 << lm;
                     let data = vec![fill; 60];
                     for _ in 0..3 {
                         let mut dec = RangeDecoder::new(&data);
-                        let pcm = decoder.decode_frame(&mut dec, data.len(), frame_size, c, 0, 21);
+                        let pcm = decoder
+                            .try_decode_frame(&mut dec, data.len(), frame_size, c, 0, 21)
+                            .unwrap();
                         assert_eq!(pcm.len(), frame_size * cc);
                         for (i, v) in pcm.iter().enumerate() {
                             assert!(v.is_finite(), "lm={lm} cc={cc} c={c} fill={fill:#x} pcm[{i}]");
@@ -1031,12 +1062,12 @@ mod tests {
     /// An all-zero range stream decodes the silence path without panicking.
     #[test]
     fn silence_frame_is_quiet() {
-        let mut decoder = CeltDecoder::new(1);
+        let mut decoder = CeltDecoder::try_with_rate(1, 48_000).unwrap();
         // A 2-byte frame: tell quickly exceeds the budget, forcing silence
         // and fallback paths everywhere.
         let data = [0x00u8, 0x00];
         let mut dec = RangeDecoder::new(&data);
-        let pcm = decoder.decode_frame(&mut dec, data.len(), 960, 1, 0, 21);
+        let pcm = decoder.try_decode_frame(&mut dec, data.len(), 960, 1, 0, 21).unwrap();
         let peak = pcm.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
         assert!(peak < 1.0, "silence-ish output, got peak {peak}");
     }

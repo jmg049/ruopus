@@ -32,6 +32,8 @@ pub enum OggOpusError {
     /// before the end of the previous packet, or after the end of the final
     /// one.
     InvalidGranule,
+    /// A writer was given a packet after the packet that closed the stream.
+    StreamFinished,
 }
 
 impl fmt::Display for OggOpusError {
@@ -44,6 +46,7 @@ impl fmt::Display for OggOpusError {
             },
             OggOpusError::InvalidCommentHeader => f.write_str("malformed OpusTags comment header"),
             OggOpusError::InvalidGranule => f.write_str("final granule position is outside the final packet"),
+            OggOpusError::StreamFinished => f.write_str("Ogg Opus stream already finished"),
         }
     }
 }
@@ -198,20 +201,22 @@ impl OpusHead {
 
     /// A standard family-0 header for mono or stereo.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `channels` is not 1 or 2.
-    #[must_use]
-    pub fn family0(channels: u8, pre_skip: u16, input_sample_rate: u32) -> Self {
-        assert!(channels == 1 || channels == 2, "family 0 allows 1 or 2 channels");
-        OpusHead {
+    /// [`ConfigError::InvalidChannels`](crate::ConfigError::InvalidChannels)
+    /// if `channels` is not 1 or 2.
+    pub const fn try_family0(channels: u8, pre_skip: u16, input_sample_rate: u32) -> Result<Self, crate::ConfigError> {
+        if channels != 1 && channels != 2 {
+            return Err(crate::ConfigError::InvalidChannels);
+        }
+        Ok(OpusHead {
             version: 1,
             channel_count: channels,
             pre_skip,
             input_sample_rate,
             output_gain_q8: 0,
             channel_mapping: ChannelMapping::Family0,
-        }
+        })
     }
 }
 
@@ -302,9 +307,11 @@ impl OpusTags {
 
 /// Reads a little-endian u32 from the front of `rest`.
 fn read_u32(rest: &mut &[u8]) -> Result<u32, OggOpusError> {
-    let (head, tail) = rest.split_at_checked(4).ok_or(OggOpusError::InvalidCommentHeader)?;
+    let (head, tail) = rest
+        .split_first_chunk::<4>()
+        .ok_or(OggOpusError::InvalidCommentHeader)?;
     *rest = tail;
-    Ok(u32::from_le_bytes(head.try_into().expect("4-byte slice")))
+    Ok(u32::from_le_bytes(*head))
 }
 
 /// Reads a u32-length-prefixed field from the front of `rest`.
@@ -542,13 +549,21 @@ impl OggOpusWriter {
     /// packet's TOC duration.
     ///
     /// `last` marks the final packet and closes the stream with the EOS flag.
-    pub fn push(&mut self, packet: &[u8], last: bool) {
-        debug_assert!(!self.finished, "stream already finished");
-        self.granule += packet_samples_48k(packet).unwrap_or(0);
+    ///
+    /// # Errors
+    ///
+    /// [`OggOpusError::StreamFinished`] when an earlier packet closed the
+    /// stream. Nothing is written then.
+    pub fn try_push(&mut self, packet: &[u8], last: bool) -> Result<(), OggOpusError> {
+        if self.finished {
+            return Err(OggOpusError::StreamFinished);
+        }
+        self.granule = self.granule.saturating_add(packet_samples_48k(packet).unwrap_or(0));
         self.pages.push(&mut self.out, packet, self.granule, last);
         if last {
             self.finished = true;
         }
+        Ok(())
     }
 
     /// Appends the final packet with an explicit granule position and closes
@@ -562,11 +577,14 @@ impl OggOpusWriter {
     /// # Errors
     ///
     /// [`OggOpusError::InvalidGranule`] when `granule_position` is before the
-    /// end of the previous packet or after the end of this one. Nothing is
-    /// written then.
+    /// end of the previous packet or after the end of this one;
+    /// [`OggOpusError::StreamFinished`] when an earlier packet closed the
+    /// stream. Nothing is written then.
     pub fn push_final(&mut self, packet: &[u8], granule_position: u64) -> Result<(), OggOpusError> {
+        if self.finished {
+            return Err(OggOpusError::StreamFinished);
+        }
         let end = check_final_granule(self.granule, packet, granule_position)?;
-        debug_assert!(!self.finished, "stream already finished");
         self.granule = end;
         self.pages.push(&mut self.out, packet, end, true);
         self.finished = true;

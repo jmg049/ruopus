@@ -1,13 +1,21 @@
 //! Streaming Ogg Opus: the streamed reader and decoder against the
 //! whole-buffer ones, granule seeking, the streaming writer, and bad input.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    reason = "tests may panic on failure"
+)]
+
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use ruopus::ogg::{
     OggOpusReader, OggOpusStreamDecoder, OggOpusStreamReader, OggOpusStreamWriter, OggOpusWriter, OggStreamError,
     OpusHead, OpusTags, PageWriter,
 };
-use ruopus::{Bandwidth, OpusEncoder, decode_ogg_opus, encode_ogg_opus};
+use ruopus::{Bandwidth, OpusEncoder, decode_ogg_opus, try_encode_ogg_opus};
 
 const FFMPEG_FILE: &[u8] = include_bytes!("fixtures/sine_mono.opus");
 const SURROUND_FILE: &[u8] = include_bytes!("fixtures/surround_51.opus");
@@ -64,7 +72,7 @@ fn test_signal(frames: usize) -> Vec<f32> {
 fn small_page_file(pcm: &[f32], per_page: usize) -> Vec<u8> {
     const FRAME: usize = 960;
     let pre_skip = 120u16;
-    let head = OpusHead::family0(2, pre_skip, 48_000);
+    let head = OpusHead::try_family0(2, pre_skip, 48_000).unwrap();
     let tags = OpusTags::default();
     let mut out = Vec::new();
     let mut pages = PageWriter::new(77);
@@ -73,7 +81,7 @@ fn small_page_file(pcm: &[f32], per_page: usize) -> Vec<u8> {
     pages.push(&mut out, &tags.to_bytes(), 0, false);
     pages.flush(&mut out);
 
-    let mut enc = OpusEncoder::new(2);
+    let mut enc = OpusEncoder::try_new(2).unwrap();
     enc.set_bandwidth(Bandwidth::FullBand);
     enc.set_bitrate(Some(96_000));
     let frames = pcm.len() / 2;
@@ -118,8 +126,8 @@ fn files() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("ffmpeg mono", FFMPEG_FILE.to_vec()),
         ("5.1 surround", SURROUND_FILE.to_vec()),
-        ("ruopus CELT", encode_ogg_opus(&pcm, 2, 64_000)),
-        ("ruopus hybrid", encode_ogg_opus(&pcm, 2, 32_000)),
+        ("ruopus CELT", try_encode_ogg_opus(&pcm, 2, 64_000).unwrap()),
+        ("ruopus hybrid", try_encode_ogg_opus(&pcm, 2, 32_000).unwrap()),
         ("small pages", small_page_file(&pcm, 7)),
     ]
 }
@@ -270,7 +278,7 @@ fn relative_error(want: &[f32], got: &[f32]) -> f64 {
 #[test]
 fn seek_past_the_end_is_an_error() {
     let pcm = test_signal(48_000);
-    let file = encode_ogg_opus(&pcm, 2, 64_000);
+    let file = try_encode_ogg_opus(&pcm, 2, 64_000).unwrap();
     let mut dec = OggOpusStreamDecoder::new(Cursor::new(file)).expect("open");
     let d = dec.duration().expect("duration").expect("known");
     assert!(dec.seek(d).is_ok());
@@ -306,7 +314,7 @@ fn seek_granule_bisects_to_the_last_page_at_or_before_the_target() {
 #[test]
 fn streaming_writer_matches_whole_buffer_writer() {
     let pcm = test_signal(48_000 * 7);
-    let file = encode_ogg_opus(&pcm, 2, 64_000);
+    let file = try_encode_ogg_opus(&pcm, 2, 64_000).unwrap();
     let mut reader = OggOpusReader::new(&file).expect("read");
     let mut packets = Vec::new();
     while let Some(p) = reader.next() {
@@ -320,7 +328,7 @@ fn streaming_writer_matches_whole_buffer_writer() {
         let mut stream = OggOpusStreamWriter::new(Vec::new(), &head, &tags, 99).expect("write");
         for (i, p) in packets.iter().enumerate() {
             let last = close_with_last && i + 1 == packets.len();
-            whole.push(p, last);
+            whole.try_push(p, last).unwrap();
             stream.push(p, last).expect("write");
         }
         if close_with_last {
@@ -334,7 +342,7 @@ fn streaming_writer_matches_whole_buffer_writer() {
     let mut stream = OggOpusStreamWriter::new(Vec::new(), &head, &tags, 99).expect("write");
     let (last, rest) = packets.split_last().expect("packets");
     for p in rest {
-        whole.push(p, false);
+        whole.try_push(p, false).unwrap();
         stream.push(p, false).expect("write");
     }
     let end = rest.len() as u64 * 960 + 100;
@@ -412,10 +420,10 @@ fn truncated_input_returns_an_error_after_the_frames_it_has() {
 
 #[test]
 fn bad_packet_is_a_packet_error() {
-    let head = OpusHead::family0(1, 0, 48_000);
+    let head = OpusHead::try_family0(1, 0, 48_000).unwrap();
     let mut writer = OggOpusWriter::new(&head, &OpusTags::default(), 1);
     // Code 3 with a frame count of zero is invalid (RFC 6716 §3.2.5).
-    writer.push(&[0x0B, 0x00], true);
+    writer.try_push(&[0x0B, 0x00], true).unwrap();
     let file = writer.finish();
     assert!(decode_ogg_opus(&file).is_err());
     let mut dec = OggOpusStreamDecoder::new(file.as_slice()).expect("headers are fine");
@@ -436,7 +444,7 @@ fn not_an_opus_stream_is_a_container_error() {
     ));
 
     // A corrupt ID header with a valid page checksum.
-    let mut head = OpusHead::family0(1, 0, 48_000).to_bytes();
+    let mut head = OpusHead::try_family0(1, 0, 48_000).unwrap().to_bytes();
     head[9] = 0; // zero channels
     let mut file = Vec::new();
     let mut pages = PageWriter::new(4);

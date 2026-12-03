@@ -670,9 +670,10 @@ impl SilkChannelEncoder {
         let mut best_sum = [0i32; MAX_NB_SUBFR];
         let mut iter = 0;
         loop {
-            if iter > 0 {
+            // Later iterations only happen with `max_bits` set, so the snapshot
+            // is there.
+            if let (true, Some((enc0, ec0))) = (iter > 0, snap_enc.as_ref()) {
                 // Restore and re-quantise the gains scaled by the multiplier.
-                let (enc0, ec0) = snap_enc.as_ref().expect("snapshot present when capping");
                 enc.clone_from(enc0);
                 self.nsq.clone_from(&self.snap_nsq);
                 self.ec_prev = *ec0;

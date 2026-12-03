@@ -248,7 +248,7 @@ handling:
 pub fn decode_packet(&mut self, data: &[u8]) -> Result<Vec<f32>, PacketError> {
     // Empty or TOC-only packet: conceal one frame (DTX / loss).
     if data.len() <= 1 {
-        return Ok(self.decode_lost(self.last_frame_size / self.ds));
+        return Ok(self.conceal(self.last_frame_size / self.ds));
     }
     let packet = Packet::parse(data)?;
     Ok(self.decode_parsed(&packet))
@@ -1997,7 +1997,7 @@ for the expected frame duration:
 
 \begin{lstlisting}[language=Rust]
 if data.len() <= 1 {
-    return Ok(self.decode_lost(self.last_frame_size / self.ds));
+    return Ok(self.conceal(self.last_frame_size / self.ds));
 }
 \end{lstlisting}
 

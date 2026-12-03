@@ -111,17 +111,12 @@ pub(crate) struct Resampler {
 }
 
 impl Resampler {
-    /// Decoder direction: `fs_hz_in` must be 8, 12
-    /// or 16 kHz; `fs_hz_out` 8-48 kHz, not below the input.
-    pub fn new(fs_hz_in: i32, fs_hz_out: i32) -> Self {
-        assert!(
-            fs_hz_in == 8000 || fs_hz_in == 12000 || fs_hz_in == 16000,
-            "decoder input rate"
-        );
-        assert!(
-            matches!(fs_hz_out, 8000 | 12000 | 16000 | 24000 | 48000),
-            "unsupported decoder output rate {fs_hz_out}"
-        );
+    /// Decoder direction: `fs_hz_in` is 8, 12 or 16 kHz and `fs_hz_out` is
+    /// 8, 12, 16, 24 or 48 kHz. Returns `None` for any other rate.
+    pub fn new(fs_hz_in: i32, fs_hz_out: i32) -> Option<Self> {
+        if !matches!(fs_hz_in, 8000 | 12000 | 16000) || !matches!(fs_hz_out, 8000 | 12000 | 16000 | 24000 | 48000) {
+            return None;
+        }
 
         // (FIR order, fractional phases, coefficients) for the down paths.
         let mut fir_order = 0usize;
@@ -149,7 +144,7 @@ impl Resampler {
             coefs = &COEFS_1_2;
             Method::DownFir
         } else {
-            panic!("unsupported decoder rate pair {fs_hz_in}->{fs_hz_out}");
+            return None;
         };
         let up2x = i32::from(method == Method::IirFir);
 
@@ -160,7 +155,7 @@ impl Resampler {
         }
 
         let fs_in_khz = (fs_hz_in / 1000) as usize;
-        Resampler {
+        Some(Resampler {
             s_iir: [0; 6],
             s_fir: [0; ORDER_FIR_12],
             s_fir32: [0; 36],
@@ -174,7 +169,7 @@ impl Resampler {
             batch_size: fs_in_khz * MAX_BATCH_SIZE_MS,
             inv_ratio_q16,
             method,
-        }
+        })
     }
 
     /// The encoder front-end resampler,
@@ -182,16 +177,12 @@ impl Resampler {
     /// internal rate `fs_hz_out` ∈ {8,12,16} kHz. Adds the 1:3/1:4/1:6 down
     /// ratios the decoder direction never needs and uses the encoder delay
     /// table.
+    /// Returns `None` for any other rate.
     #[must_use]
-    pub fn new_enc(fs_hz_in: i32, fs_hz_out: i32) -> Self {
-        assert!(
-            matches!(fs_hz_in, 8000 | 12000 | 16000 | 24000 | 48000),
-            "unsupported encoder input rate {fs_hz_in}"
-        );
-        assert!(
-            fs_hz_out == 8000 || fs_hz_out == 12000 || fs_hz_out == 16000,
-            "encoder output rate"
-        );
+    pub fn new_enc(fs_hz_in: i32, fs_hz_out: i32) -> Option<Self> {
+        if !matches!(fs_hz_in, 8000 | 12000 | 16000 | 24000 | 48000) || !matches!(fs_hz_out, 8000 | 12000 | 16000) {
+            return None;
+        }
 
         let mut fir_order = 0usize;
         let mut fir_fracs = 0i32;
@@ -233,7 +224,7 @@ impl Resampler {
             coefs = &COEFS_1_6;
             Method::DownFir
         } else {
-            panic!("unsupported encoder rate pair {fs_hz_in}->{fs_hz_out}");
+            return None;
         };
         let up2x = i32::from(method == Method::IirFir);
 
@@ -243,7 +234,7 @@ impl Resampler {
         }
 
         let fs_in_khz = (fs_hz_in / 1000) as usize;
-        Resampler {
+        Some(Resampler {
             s_iir: [0; 6],
             s_fir: [0; ORDER_FIR_12],
             s_fir32: [0; 36],
@@ -257,7 +248,7 @@ impl Resampler {
             batch_size: fs_in_khz * MAX_BATCH_SIZE_MS,
             inv_ratio_q16,
             method,
-        }
+        })
     }
 
     /// The configured output rate in Hz.
@@ -522,7 +513,7 @@ mod down_tests {
             ),
         ];
         for (fs_in, fs_out, frames) in cases {
-            let mut r = Resampler::new(fs_in, fs_out);
+            let mut r = Resampler::new(fs_in, fs_out).unwrap();
             let in_len = (fs_in / 1000 * 20) as usize;
             let out_len = (fs_out / 1000 * 20) as usize;
             for (frame, (want_head, want_tail)) in frames.iter().enumerate() {
@@ -618,7 +609,7 @@ mod tests {
         ];
 
         for (fs_in, fs_out, frames) in cases {
-            let mut r = Resampler::new(fs_in, fs_out);
+            let mut r = Resampler::new(fs_in, fs_out).unwrap();
             let in_len = (fs_in / 1000 * 20) as usize;
             let out_len = (fs_out / 1000 * 20) as usize;
             for (frame, (want_head, want_tail)) in frames.iter().enumerate() {
@@ -688,7 +679,7 @@ mod tests {
         ];
 
         for (fs_in, fs_out, frames) in cases {
-            let mut r = Resampler::new_enc(fs_in, fs_out);
+            let mut r = Resampler::new_enc(fs_in, fs_out).unwrap();
             let in_len = (fs_in / 1000 * 20) as usize;
             let out_len = (fs_out / 1000 * 20) as usize;
             for (frame, (want_head, want_tail)) in frames.iter().enumerate() {

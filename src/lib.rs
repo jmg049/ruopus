@@ -52,9 +52,9 @@ mod encoder;
 #[cfg(feature = "std")]
 mod encoder_analysis;
 mod multistream;
-pub use decoder::{OggDecodeError, OpusDecoder, decode_ogg_opus};
+pub use decoder::{ConfigError, OggDecodeError, OpusDecoder, decode_ogg_opus};
 #[cfg(feature = "std")]
-pub use encoder::{Application, EncodeError, OpusEncoder, Signal, encode_ogg_opus};
+pub use encoder::{Application, EncodeError, OpusEncoder, Signal, try_encode_ogg_opus};
 pub use multistream::MultistreamDecoder;
 #[cfg(feature = "std")]
 pub use silk::encode::api::{SilkEncoder, SilkStereoEncoder};
@@ -69,4 +69,4 @@ mod simd;
 mod python;
 
 pub use packet::{Bandwidth, FrameSize, Mode, Packet, PacketError, Toc};
-pub use range::{RangeDecoder, RangeEncoder, RangeEncoderError};
+pub use range::{RangeDecoder, RangeDecoderError, RangeEncoder, RangeEncoderError};

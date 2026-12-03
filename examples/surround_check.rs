@@ -2,13 +2,13 @@
 //! libopus differential harness, then compares if a reference exists.
 use ruopus::ogg::{ChannelMapping, OggOpusReader};
 
-fn main() {
-    let path = std::env::args().nth(1).expect("usage: surround_check <file.opus>");
-    let data = std::fs::read(&path).unwrap();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::args().nth(1).ok_or("usage: surround_check <file.opus>")?;
+    let data = std::fs::read(&path)?;
 
     // Dump packets + layout for the C harness.
     {
-        let mut r = OggOpusReader::new(&data).unwrap();
+        let mut r = OggOpusReader::new(&data)?;
         let head = r.head().clone();
         let ChannelMapping::Table {
             stream_count,
@@ -17,7 +17,7 @@ fn main() {
             ..
         } = &head.channel_mapping
         else {
-            panic!("not a multistream file");
+            return Err("not a multistream file".into());
         };
         let mut f: Vec<u8> = Vec::new();
         f.push(head.channel_count);
@@ -28,14 +28,14 @@ fn main() {
             f.extend_from_slice(&(p.data.len() as u32).to_be_bytes());
             f.extend_from_slice(&p.data);
         }
-        std::fs::write("/tmp/surround_pkts.bin", &f).unwrap();
+        std::fs::write("/tmp/surround_pkts.bin", &f)?;
         println!(
             "channels={} streams={stream_count} coupled={coupled_count} mapping={mapping:?} pre_skip={}",
             head.channel_count, head.pre_skip
         );
     }
 
-    let (pcm, head) = ruopus::decode_ogg_opus(&data).unwrap();
+    let (pcm, head) = ruopus::decode_ogg_opus(&data)?;
     println!(
         "decoded {} samples x {} ch",
         pcm.len() / usize::from(head.channel_count),
@@ -45,8 +45,8 @@ fn main() {
     if let Ok(refbytes) = std::fs::read("/tmp/surround_ref.f32") {
         let refpcm: Vec<f32> = refbytes
             .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
+            .map(|c| <[u8; 4]>::try_from(c).map(f32::from_le_bytes))
+            .collect::<Result<_, _>>()?;
         // The reference decode includes pre-skip and no end trim; ours is
         // trimmed. Compare the overlap with pre-skip alignment.
         let ch = usize::from(head.channel_count);
@@ -62,4 +62,5 @@ fn main() {
             10.0 * (sig / noise.max(1e-30)).log10()
         );
     }
+    Ok(())
 }

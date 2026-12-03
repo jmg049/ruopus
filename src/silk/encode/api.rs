@@ -11,7 +11,7 @@
 //! mid-only→side transition reset). Frames are always coded active (no DTX).
 //! Both paths support in-band FEC (LBRR): each packet carries a reduced-rate
 //! redundant copy of the *previous* packet's frame(s) so a lost packet can be
-//! recovered from its successor via `decode_fec`.
+//! recovered from its successor via `try_decode_fec`.
 
 extern crate alloc;
 use alloc::vec;
@@ -22,6 +22,29 @@ use super::super::tables::{LBRR_FLAGS_2_ICDF, LBRR_FLAGS_3_ICDF};
 use super::frame::SilkChannelEncoder;
 use super::stereo::{StereoEncState, lr_to_ms, stereo_encode_mid_only, stereo_encode_pred};
 use crate::range::RangeEncoder;
+use crate::{ConfigError, EncodeError};
+
+/// The number of SILK frames in `len` samples of one channel, when that is a
+/// valid packet: one 10 ms frame, or one to three 20 ms frames (60 ms is the
+/// longest SILK packet).
+/// Checks a SILK encoder setting: the internal rate `fs_khz` is 8, 12 or 16
+/// and the subframe count `nb_subfr` is 2 (10 ms) or 4 (20 ms).
+fn check_config(fs_khz: i32, nb_subfr: usize) -> Result<(), ConfigError> {
+    if matches!(fs_khz, 8 | 12 | 16) && matches!(nb_subfr, 2 | 4) {
+        Ok(())
+    } else {
+        Err(ConfigError::InvalidSilkConfig)
+    }
+}
+
+fn frames_in(len: usize, fs_khz: i32, nb_subfr: usize) -> Result<usize, EncodeError> {
+    let frame_length = nb_subfr * 5 * fs_khz as usize;
+    let max_frames = if nb_subfr == 2 { 1 } else { 3 };
+    if frame_length == 0 || len == 0 || len % frame_length != 0 || len / frame_length > max_frames {
+        return Err(EncodeError::InvalidFrameSize);
+    }
+    Ok(len / frame_length)
+}
 
 /// A SILK encoder for one mono stream.
 #[derive(Clone)]
@@ -49,8 +72,18 @@ pub struct SilkEncoder {
 impl SilkEncoder {
     /// A new encoder at the given internal rate (`fs_khz` ∈ {8, 12, 16}) and
     /// subframe count (`nb_subfr` = 4 for 20 ms, 2 for 10 ms).
-    #[must_use]
-    pub fn new(fs_khz: i32, nb_subfr: usize) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::InvalidSilkConfig`] for any other rate or subframe
+    /// count.
+    pub fn try_new(fs_khz: i32, nb_subfr: usize) -> Result<Self, ConfigError> {
+        check_config(fs_khz, nb_subfr)?;
+        Ok(Self::new_unchecked(fs_khz, nb_subfr))
+    }
+
+    /// A new encoder for settings the caller has already checked.
+    pub(crate) fn new_unchecked(fs_khz: i32, nb_subfr: usize) -> Self {
         SilkEncoder {
             ch: SilkChannelEncoder::new(fs_khz, nb_subfr),
             final_range: 0,
@@ -77,7 +110,7 @@ impl SilkEncoder {
 
     /// Enables or disables in-band FEC (LBRR) generation. When enabled, each
     /// packet carries a redundant copy of its SILK frame(s) so the decoder can
-    /// reconstruct a lost frame from the next packet via `decode_fec`.
+    /// reconstruct a lost frame from the next packet via `try_decode_fec`.
     pub fn set_inband_fec(&mut self, on: bool) {
         self.use_inband_fec = on;
     }
@@ -93,42 +126,56 @@ impl SilkEncoder {
         self.ch.set_complexity(complexity);
     }
 
+    /// The number of SILK frames in `input`, or the error for a bad length.
+    fn frames(&self, input: &[i16]) -> Result<usize, EncodeError> {
+        frames_in(input.len(), self.ch.fs_khz, self.ch.nb_subfr)
+    }
+
     /// Encodes `input` to a SILK payload of at most `max_payload` bytes. Each
     /// attempt applies the per-frame hard bit cap (the gain-multiplier rate
     /// control), which scales the gains coarser until the frame fits; if the
     /// cap's gain ceiling is not enough, the coding SNR (bitrate) is lowered
-    /// and the encode retried from a snapshot. Returns `None` if even the
-    /// minimum bitrate cannot fit. The encoder state advances exactly once.
+    /// and the encode retried from a snapshot. The encoder state advances
+    /// exactly once on success.
     ///
-    /// # Panics
+    /// `input` is one 10 ms frame (`nb_subfr` 2) or one to three 20 ms frames
+    /// (`nb_subfr` 4) at the internal rate.
     ///
-    /// Panics if `input` is not a whole number of frames.
-    pub fn encode_capped(&mut self, input: &[i16], max_payload: usize) -> Option<Vec<u8>> {
-        let max_bits = (max_payload * 8) as i32;
+    /// # Errors
+    ///
+    /// [`EncodeError::InvalidFrameSize`] for any other length;
+    /// [`EncodeError::InvalidBudget`] if even the minimum bitrate cannot fit
+    /// `max_payload`. The encoder state is unchanged then.
+    pub fn try_encode_capped(&mut self, input: &[i16], max_payload: usize) -> Result<Vec<u8>, EncodeError> {
+        self.frames(input)?;
+        let max_bits = (max_payload.min(i32::MAX as usize / 8) * 8) as i32;
         let snapshot = self.clone();
         let mut bps = self.ch.target_rate_bps;
         for _ in 0..6 {
             let mut enc = RangeEncoder::new(1275);
-            self.encode_into(&mut enc, input, Some(max_bits));
+            self.encode_frames(&mut enc, input, Some(max_bits));
             let bits = (enc.tell_frac() as usize + 7) >> 3;
             let nbytes = bits.div_ceil(8).max(2);
             if nbytes <= max_payload {
-                self.final_range = enc.range_size();
-                enc.shrink(nbytes);
-                return Some(enc.finalize().expect("capped SILK packet fits the range coder"));
+                let final_range = enc.range_size();
+                if let Ok(payload) = enc.try_shrink(nbytes).and_then(|()| enc.finalize()) {
+                    self.final_range = final_range;
+                    return Ok(payload);
+                }
             }
             // The hard cap's gain ceiling was not enough; lower the rate and retry.
+            *self = snapshot.clone();
             if bps <= 6_000 {
-                return None;
+                break;
             }
             bps = (bps * 3 / 4).max(6_000);
-            *self = snapshot.clone();
             self.set_bitrate(bps);
         }
-        None
+        *self = snapshot;
+        Err(EncodeError::InvalidBudget)
     }
 
-    /// The range coder state after the last [`encode`](Self::encode)
+    /// The range coder state after the last [`try_encode`](Self::try_encode)
     /// (`OPUS_GET_FINAL_RANGE`).
     #[must_use]
     pub const fn final_range(&self) -> u32 {
@@ -137,30 +184,27 @@ impl SilkEncoder {
 
     /// Encodes `input` (i16 PCM at the internal rate) into a SILK payload.
     /// The number of SILK frames in the packet is inferred from the length:
-    /// one frame is `nb_subfr * 5 * fs_khz` samples, and a 40/60 ms packet is
-    /// 2/3 such (20 ms) frames.
+    /// one frame is `nb_subfr * 5 * fs_khz` samples. A 10 ms encoder
+    /// (`nb_subfr` 2) takes one frame; a 20 ms encoder takes one to three
+    /// (a 20, 40 or 60 ms packet).
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `input` is not a whole number of frames, or if the coded
-    /// packet does not fit the range coder (it always does for valid inputs).
-    #[must_use]
-    pub fn encode(&mut self, input: &[i16]) -> Vec<u8> {
-        let frame_length = self.ch.nb_subfr * 5 * self.ch.fs_khz as usize;
-        assert!(
-            !input.is_empty() && input.len() % frame_length == 0,
-            "input must be a whole number of frames"
-        );
+    /// [`EncodeError::InvalidFrameSize`] for any other length;
+    /// [`EncodeError::InvalidBudget`] if the coded packet overflows the
+    /// 1275-byte Opus frame limit.
+    pub fn try_encode(&mut self, input: &[i16]) -> Result<Vec<u8>, EncodeError> {
+        self.frames(input)?;
         let mut enc = RangeEncoder::new(1275);
-        self.encode_into(&mut enc, input, None);
+        self.encode_frames(&mut enc, input, None);
         self.final_range = enc.range_size();
         // `finalize` returns the full allocated buffer; shrink to the bytes the
         // coder actually used (SILK is purely range-coded, no raw-bit tail) so
         // the payload is the real frame size.
         let bits = (enc.tell_frac() as usize + 7) >> 3;
         let nbytes = bits.div_ceil(8).max(2);
-        enc.shrink(nbytes);
-        enc.finalize().expect("SILK packet fits the range coder")
+        enc.try_shrink(nbytes).map_err(|_| EncodeError::InvalidBudget)?;
+        enc.finalize().map_err(|_| EncodeError::InvalidBudget)
     }
 
     /// Writes the SILK header and frames for `input` into the shared range
@@ -172,15 +216,25 @@ impl SilkEncoder {
     /// until the running total fits, reserving room for the CELT high band in
     /// hybrid packets.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `input` is not a whole number of frames.
-    pub fn encode_into(&mut self, enc: &mut RangeEncoder, input: &[i16], max_bits: Option<i32>) {
+    /// [`EncodeError::InvalidFrameSize`] if `input` is not one 10 ms frame or
+    /// one to three 20 ms frames. Nothing is written then.
+    pub fn try_encode_into(
+        &mut self,
+        enc: &mut RangeEncoder,
+        input: &[i16],
+        max_bits: Option<i32>,
+    ) -> Result<(), EncodeError> {
+        self.frames(input)?;
+        self.encode_frames(enc, input, max_bits);
+        Ok(())
+    }
+
+    /// The body of [`try_encode_into`](Self::try_encode_into), for an
+    /// `input` length already checked.
+    fn encode_frames(&mut self, enc: &mut RangeEncoder, input: &[i16], max_bits: Option<i32>) {
         let frame_length = self.ch.nb_subfr * 5 * self.ch.fs_khz as usize;
-        assert!(
-            !input.is_empty() && input.len() % frame_length == 0,
-            "input must be a whole number of frames"
-        );
         let n_frames = input.len() / frame_length;
         self.ch.set_n_frames_per_packet(n_frames as i32);
 
@@ -352,9 +406,20 @@ pub struct SilkStereoEncoder {
 }
 
 impl SilkStereoEncoder {
-    /// A new stereo encoder at the given internal rate and subframe count.
-    #[must_use]
-    pub fn new(fs_khz: i32, nb_subfr: usize) -> Self {
+    /// A new stereo encoder at the given internal rate (`fs_khz` ∈ {8, 12,
+    /// 16}) and subframe count (`nb_subfr` = 4 for 20 ms, 2 for 10 ms).
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::InvalidSilkConfig`] for any other rate or subframe
+    /// count.
+    pub fn try_new(fs_khz: i32, nb_subfr: usize) -> Result<Self, ConfigError> {
+        check_config(fs_khz, nb_subfr)?;
+        Ok(Self::new_unchecked(fs_khz, nb_subfr))
+    }
+
+    /// A new stereo encoder for settings the caller has already checked.
+    pub(crate) fn new_unchecked(fs_khz: i32, nb_subfr: usize) -> Self {
         SilkStereoEncoder {
             stereo: StereoEncState::default(),
             mid: SilkChannelEncoder::new(fs_khz, nb_subfr),
@@ -407,7 +472,7 @@ impl SilkStereoEncoder {
         self.side.set_complexity(complexity);
     }
 
-    /// The range coder state after the last [`encode`](Self::encode).
+    /// The range coder state after the last [`try_encode`](Self::try_encode).
     #[must_use]
     pub const fn final_range(&self) -> u32 {
         self.final_range
@@ -424,19 +489,31 @@ impl SilkStereoEncoder {
     /// the internal rate, a whole number of frames each) into a stereo SILK
     /// payload.
     ///
-    /// # Panics
+    /// Each channel is one 10 ms frame (`nb_subfr` 2) or one to three 20 ms
+    /// frames (`nb_subfr` 4).
     ///
-    /// Panics if the channels differ in length or are not a whole number of
-    /// frames, or if the packet does not fit the range coder.
-    #[must_use]
-    pub fn encode(&mut self, left: &[i16], right: &[i16]) -> Vec<u8> {
+    /// # Errors
+    ///
+    /// [`EncodeError::InvalidFrameSize`] if the channels differ in length or
+    /// either is any other length; [`EncodeError::InvalidBudget`] if the coded
+    /// packet overflows the 1275-byte Opus frame limit.
+    pub fn try_encode(&mut self, left: &[i16], right: &[i16]) -> Result<Vec<u8>, EncodeError> {
+        self.check(left, right)?;
         let mut enc = RangeEncoder::new(1275);
-        self.encode_into(&mut enc, left, right, None);
+        self.encode_frames(&mut enc, left, right, None);
         self.final_range = enc.range_size();
         let bits = (enc.tell_frac() as usize + 7) >> 3;
         let nbytes = bits.div_ceil(8).max(2);
-        enc.shrink(nbytes);
-        enc.finalize().expect("SILK stereo packet fits the range coder")
+        enc.try_shrink(nbytes).map_err(|_| EncodeError::InvalidBudget)?;
+        enc.finalize().map_err(|_| EncodeError::InvalidBudget)
+    }
+
+    /// Checks that `left` and `right` are one valid packet's worth of frames.
+    fn check(&self, left: &[i16], right: &[i16]) -> Result<usize, EncodeError> {
+        if left.len() != right.len() {
+            return Err(EncodeError::InvalidFrameSize);
+        }
+        frames_in(left.len(), self.fs_khz, self.nb_subfr)
     }
 
     /// Writes the stereo SILK header and frames into the shared range coder
@@ -448,14 +525,27 @@ impl SilkStereoEncoder {
     /// the side frame to the same cumulative budget, so the combined SILK low
     /// band leaves the CELT high band room in a hybrid packet.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the channels differ in length or are not a whole number of
-    /// frames.
-    pub fn encode_into(&mut self, enc: &mut RangeEncoder, left: &[i16], right: &[i16], max_bits: Option<i32>) {
+    /// [`EncodeError::InvalidFrameSize`] if the channels differ in length or
+    /// are not one 10 ms frame or one to three 20 ms frames. Nothing is
+    /// written then.
+    pub fn try_encode_into(
+        &mut self,
+        enc: &mut RangeEncoder,
+        left: &[i16],
+        right: &[i16],
+        max_bits: Option<i32>,
+    ) -> Result<(), EncodeError> {
+        self.check(left, right)?;
+        self.encode_frames(enc, left, right, max_bits);
+        Ok(())
+    }
+
+    /// The body of [`try_encode_into`](Self::try_encode_into), for lengths
+    /// already checked.
+    fn encode_frames(&mut self, enc: &mut RangeEncoder, left: &[i16], right: &[i16], max_bits: Option<i32>) {
         let fl = self.nb_subfr * 5 * self.fs_khz as usize;
-        assert_eq!(left.len(), right.len(), "channel length mismatch");
-        assert!(!left.is_empty() && left.len() % fl == 0, "whole frames");
         let n_frames = left.len() / fl;
 
         // Pass 1: LR→MS per frame (advances the stereo state), collecting the
@@ -757,9 +847,9 @@ mod tests {
             })
             .collect();
 
-        let mut e = SilkEncoder::new(fs_khz, nb_subfr);
+        let mut e = SilkEncoder::try_new(fs_khz, nb_subfr).unwrap();
         e.set_bitrate(24000);
-        let bytes = e.encode(&input);
+        let bytes = e.try_encode(&input).unwrap();
         assert!(!bytes.is_empty());
         let xq_enc: Vec<i16> = e.ch.nsq.xq[ltp_mem..ltp_mem + frame_length].to_vec();
 
@@ -773,7 +863,7 @@ mod tests {
         let mut d = SilkDecoder::new();
         let mut dec = RangeDecoder::new(&bytes);
         let mut out: Vec<i16> = vec![];
-        d.decode(&mut dec, &ctl, true, &mut out);
+        d.try_decode(&mut dec, &ctl, true, &mut out).unwrap();
 
         assert_eq!(out.len(), frame_length, "one frame of output");
         // The output resampler imposes a pure delay; find it and confirm the
@@ -805,9 +895,9 @@ mod tests {
             })
             .collect();
 
-        let mut e = SilkEncoder::new(fs_khz, nb_subfr);
+        let mut e = SilkEncoder::try_new(fs_khz, nb_subfr).unwrap();
         e.set_bitrate(24000);
-        let bytes = e.encode(&input);
+        let bytes = e.try_encode(&input).unwrap();
         assert!(!bytes.is_empty());
 
         let ctl = DecControl {
@@ -820,8 +910,8 @@ mod tests {
         let mut d = SilkDecoder::new();
         let mut dec = RangeDecoder::new(&bytes);
         let mut out: Vec<i16> = vec![];
-        d.decode(&mut dec, &ctl, true, &mut out);
-        d.decode(&mut dec, &ctl, false, &mut out);
+        d.try_decode(&mut dec, &ctl, true, &mut out).unwrap();
+        d.try_decode(&mut dec, &ctl, false, &mut out).unwrap();
         assert_eq!(out.len(), total, "two frames of output");
 
         // Correlate (delay-aligned) with the input; a conditional-coding
@@ -848,7 +938,7 @@ mod tests {
         let (fs_khz, nb_subfr) = (16i32, 4usize);
         let fl = nb_subfr * 5 * fs_khz as usize;
 
-        let mut e = SilkStereoEncoder::new(fs_khz, nb_subfr);
+        let mut e = SilkStereoEncoder::try_new(fs_khz, nb_subfr).unwrap();
         let mut d = SilkDecoder::new();
         let ctl = DecControl {
             channels_internal: 2,
@@ -875,14 +965,14 @@ mod tests {
                 l[i] = a;
                 r[i] = b;
             }
-            let bytes = e.encode(&l, &r);
+            let bytes = e.try_encode(&l, &r).unwrap();
             // The side channel becomes active once the width builds up.
             if !bytes.is_empty() && e.side_active() {
                 saw_side = true;
             }
             let mut dec = RangeDecoder::new(&bytes);
             let mut out: Vec<i16> = vec![];
-            d.decode(&mut dec, &ctl, true, &mut out);
+            d.try_decode(&mut dec, &ctl, true, &mut out).unwrap();
             assert_eq!(out.len(), 2 * fl, "stereo frame output length");
             assert_eq!(dec.range_size(), e.final_range(), "range mismatch at frame {f}");
             last = (l, r, out);

@@ -4,6 +4,8 @@
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
 
+use crate::python::numpy_io::borrow_1d;
+
 /// LPC prediction coefficients returned by :func:`lpc_analysis` or
 /// :func:`levinson_durbin`.
 #[pyclass(module = "ruopus.lowlevel", name = "LpcCoefficients")]
@@ -136,7 +138,7 @@ pub fn compute_autocorrelation<'py>(
     sig: PyReadonlyArray1<'_, f32>,
     order: usize,
 ) -> Bound<'py, PyArray1<f64>> {
-    let ac = autocorrelation_impl(sig.as_slice().unwrap(), order);
+    let ac = autocorrelation_impl(&borrow_1d(&sig), order);
     PyArray1::from_vec(py, ac)
 }
 
@@ -157,7 +159,8 @@ pub fn compute_autocorrelation<'py>(
 ///     becomes unstable during the recursion.
 #[pyfunction]
 pub fn levinson_durbin(_py: Python<'_>, ac: PyReadonlyArray1<'_, f64>, order: usize) -> Option<LpcCoefficients> {
-    let r = ac.as_slice().unwrap();
+    let r = borrow_1d(&ac);
+    let r: &[_] = &r;
     levinson_solve(r, order).map(|coeffs_f64| LpcCoefficients { order, coeffs_f64 })
 }
 
@@ -184,7 +187,7 @@ pub fn levinson_durbin(_py: Python<'_>, ac: PyReadonlyArray1<'_, f64>, order: us
 ///     If the autocorrelation matrix is singular even after regularisation.
 #[pyfunction]
 pub fn lpc_analysis(_py: Python<'_>, sig: PyReadonlyArray1<'_, f32>, order: usize) -> PyResult<LpcCoefficients> {
-    let mut ac = autocorrelation_impl(sig.as_slice().unwrap(), order);
+    let mut ac = autocorrelation_impl(&borrow_1d(&sig), order);
     // Regularise R[0] to keep the Toeplitz matrix positive-definite even for
     // near-singular cases such as pure sinusoids at high LPC order.
     ac[0] *= 1.0 + 1e-4;
@@ -204,7 +207,7 @@ pub fn lpc_residual<'py>(
     sig: PyReadonlyArray1<'_, f32>,
     coeffs: &LpcCoefficients,
 ) -> Bound<'py, PyArray1<f32>> {
-    let out = residual_impl(sig.as_slice().unwrap(), &coeffs.coeffs_f64, &[]);
+    let out = residual_impl(&borrow_1d(&sig), &coeffs.coeffs_f64, &[]);
     PyArray1::from_vec(py, out)
 }
 
@@ -219,7 +222,7 @@ pub fn lpc_synthesis<'py>(
     res: PyReadonlyArray1<'_, f32>,
     coeffs: &LpcCoefficients,
 ) -> Bound<'py, PyArray1<f32>> {
-    let out = synthesis_impl(res.as_slice().unwrap(), &coeffs.coeffs_f64, &[]);
+    let out = synthesis_impl(&borrow_1d(&res), &coeffs.coeffs_f64, &[]);
     PyArray1::from_vec(py, out)
 }
 
@@ -245,7 +248,8 @@ pub fn lpc_residual_stateful<'py>(
     sig: PyReadonlyArray1<'_, f32>,
     coeffs: &LpcCoefficients,
 ) -> PyResult<(Bound<'py, PyArray1<f32>>, Vec<f32>)> {
-    let s = sig.as_slice().unwrap();
+    let s = borrow_1d(&sig);
+    let s: &[_] = &s;
     let out = residual_impl(s, &coeffs.coeffs_f64, &[]);
     let order = coeffs.order;
     let state: Vec<f32> = if s.len() >= order {
@@ -281,7 +285,8 @@ pub fn lpc_synthesis_stateful<'py>(
     coeffs: &LpcCoefficients,
     state: Option<Vec<f32>>,
 ) -> PyResult<(Bound<'py, PyArray1<f32>>, Vec<f32>)> {
-    let r = res.as_slice().unwrap();
+    let r = borrow_1d(&res);
+    let r: &[_] = &r;
     let history = state.unwrap_or_else(|| vec![0.0f32; coeffs.order]);
     let out = synthesis_impl(r, &coeffs.coeffs_f64, &history);
     let order = coeffs.order;
@@ -314,7 +319,8 @@ pub fn lpc_synthesis_stateful<'py>(
 #[pyfunction]
 #[pyo3(signature = (sig, min_lag = 20, max_lag = 200))]
 pub fn estimate_pitch(_py: Python<'_>, sig: PyReadonlyArray1<'_, f32>, min_lag: usize, max_lag: usize) -> usize {
-    let s = sig.as_slice().unwrap();
+    let s = borrow_1d(&sig);
+    let s: &[_] = &s;
     let energy: f64 = s.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
     if energy == 0.0 {
         return min_lag;
@@ -364,7 +370,8 @@ pub fn ltp_residual<'py>(
     lag: usize,
     gain: f32,
 ) -> Bound<'py, PyArray1<f32>> {
-    let s = sig.as_slice().unwrap();
+    let s = borrow_1d(&sig);
+    let s: &[_] = &s;
     let out: Vec<f32> = s
         .iter()
         .enumerate()
@@ -400,7 +407,8 @@ pub fn ltp_synthesis<'py>(
     lag: usize,
     gain: f32,
 ) -> Bound<'py, PyArray1<f32>> {
-    let r = res.as_slice().unwrap();
+    let r = borrow_1d(&res);
+    let r: &[_] = &r;
     let mut out = vec![0.0f32; r.len()];
     for n in 0..r.len() {
         let pred = if n >= lag { gain * out[n - lag] } else { 0.0 };

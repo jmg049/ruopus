@@ -42,21 +42,22 @@ struct Config {
     demo_bw: &'static str,
 }
 
-fn read_pcm_s16le(path: &str) -> Vec<f32> {
-    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-    bytes
+fn read_pcm_s16le(path: &str) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+    Ok(bytes
         .chunks_exact(2)
         .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
-        .collect()
+        .collect())
 }
 
-fn write_pcm_s16le(path: &str, pcm: &[f32]) {
+fn write_pcm_s16le(path: &str, pcm: &[f32]) -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = Vec::with_capacity(pcm.len() * 2);
     for &v in pcm {
         let s = (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
         bytes.extend_from_slice(&s.to_le_bytes());
     }
-    std::fs::write(path, &bytes).unwrap_or_else(|e| panic!("write {path}: {e}"));
+    std::fs::write(path, &bytes).map_err(|e| format!("write {path}: {e}"))?;
+    Ok(())
 }
 
 /// Delay-aligned global SNR in dB: searches a lag window for the alignment
@@ -93,11 +94,11 @@ fn aligned_snr(reference: &[f32], degraded: &[f32]) -> (usize, f64) {
 /// the decoded signal, total coded byte count, and the number of frames that
 /// fell back to CELT (a hybrid frame whose SILK low band could not be squeezed
 /// under its byte share falls back to CELT-only so the stream stays complete).
-fn our_roundtrip(pcm: &[f32], cfg: &Config) -> (Vec<f32>, usize, usize) {
-    let mut enc = OpusEncoder::new(1);
+fn our_roundtrip(pcm: &[f32], cfg: &Config) -> Result<(Vec<f32>, usize, usize), Box<dyn std::error::Error>> {
+    let mut enc = OpusEncoder::try_new(1)?;
     enc.set_bandwidth(cfg.bw);
     enc.set_bitrate(Some(cfg.bitrate));
-    let mut dec = OpusDecoder::new(1);
+    let mut dec = OpusDecoder::try_with_rate(48_000, 1)?;
     // Generous budget: the rate is governed by the target bitrate (VBR), and we
     // report the achieved rate - measuring quality at a target, not CBR fill.
     let max_bytes = 1275;
@@ -114,12 +115,11 @@ fn our_roundtrip(pcm: &[f32], cfg: &Config) -> (Vec<f32>, usize, usize) {
         .or_else(|_| {
             fallbacks += 1;
             enc.encode(frame, max_bytes)
-        })
-        .expect("our encode (incl. CELT fallback)");
+        })?;
         total += packet.len();
-        out.extend_from_slice(&dec.decode_packet(&packet).expect("our decode"));
+        out.extend_from_slice(&dec.decode_packet(&packet)?);
     }
-    (out, total, fallbacks)
+    Ok((out, total, fallbacks))
 }
 
 /// Runs the reference encoder+decoder via `opus_demo`, returning the decoded
@@ -168,7 +168,7 @@ fn libopus_roundtrip(input_path: &str, cfg: &Config, demo: &str) -> Option<(Vec<
         i += 8 + len;
         total += len;
     }
-    Some((read_pcm_s16le(&out), total))
+    Some((read_pcm_s16le(&out).ok()?, total))
 }
 
 fn kbps(total_bytes: usize, n_samples: usize) -> f64 {
@@ -176,12 +176,12 @@ fn kbps(total_bytes: usize, n_samples: usize) -> f64 {
     (total_bytes as f64 * 8.0) / seconds / 1000.0
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input = std::env::args().nth(1).unwrap_or_else(|| {
         eprintln!("usage: encoder_quality <input.pcm>  (48 kHz mono s16le)");
         std::process::exit(2);
     });
-    let pcm = read_pcm_s16le(&input);
+    let pcm = read_pcm_s16le(&input)?;
     let n = pcm.len() / FRAME * FRAME;
     let demo = std::env::var("OPUS_DEMO").unwrap_or_else(|_| "/tmp/opus-ref/build/opus_demo".to_string());
 
@@ -244,10 +244,10 @@ fn main() {
     println!("{}", "-".repeat(72));
 
     for cfg in &configs {
-        let (our_out, our_bytes, fallbacks) = our_roundtrip(&pcm[..n], cfg);
+        let (our_out, our_bytes, fallbacks) = our_roundtrip(&pcm[..n], cfg)?;
         let (_, our_snr) = aligned_snr(&pcm[..n], &our_out);
         let our_kbps = kbps(our_bytes, n);
-        write_pcm_s16le(&format!("/tmp/eq_{}.ours.pcm", cfg.label), &our_out);
+        write_pcm_s16le(&format!("/tmp/eq_{}.ours.pcm", cfg.label), &our_out)?;
         let note = if fallbacks > 0 {
             format!("  [{fallbacks} CELT fallback]")
         } else {
@@ -276,4 +276,5 @@ fn main() {
             },
         }
     }
+    Ok(())
 }

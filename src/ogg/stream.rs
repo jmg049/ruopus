@@ -14,8 +14,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::vec::Vec;
 
 use super::opus::{
-    AudioPacket, OPUS_HEAD_MAGIC, OggOpusError, OpusHead, OpusTags, check_final_granule, packet_samples_48k,
-    resolve_group,
+    AudioPacket, ChannelMapping, OPUS_HEAD_MAGIC, OggOpusError, OpusHead, OpusTags, check_final_granule,
+    packet_samples_48k, resolve_group,
 };
 use super::page::{NO_GRANULE, OggError, OggPacket, PacketAssembler, Page, PageWriter, find_capture};
 use crate::decoder::{OggChannelDecoder, output_gain};
@@ -294,7 +294,15 @@ impl<R: Read> OggOpusStreamReader<R> {
         };
         let mut reader = OggOpusStreamReader {
             pages,
-            head: OpusHead::family0(1, 0, 0),
+            // A placeholder until the real header is read below.
+            head: OpusHead {
+                version: 1,
+                channel_count: 1,
+                pre_skip: 0,
+                input_sample_rate: 0,
+                output_gain_q8: 0,
+                channel_mapping: ChannelMapping::Family0,
+            },
             tags: OpusTags::default(),
             serial,
             assembler,
@@ -696,7 +704,8 @@ impl<R: Read> OggOpusStreamDecoder<R> {
     pub fn new(reader: R) -> Result<Self, OggStreamError> {
         let reader = OggOpusStreamReader::new(reader)?;
         let head = reader.head();
-        let decoder = OggChannelDecoder::new(head);
+        let decoder =
+            OggChannelDecoder::try_new(head).map_err(|_| OggStreamError::InvalidInput("unsupported channel layout"))?;
         let channels = usize::from(head.channel_count);
         let gain = output_gain(head);
         let skip_until = u64::from(head.pre_skip);
@@ -924,7 +933,8 @@ impl<R: Read + Seek> OggOpusStreamDecoder<R> {
         } else {
             resume
         };
-        self.decoder = OggChannelDecoder::new(&self.reader.head);
+        self.decoder = OggChannelDecoder::try_new(&self.reader.head)
+            .map_err(|_| OggStreamError::InvalidInput("unsupported channel layout"))?;
         self.pending.clear();
         self.pending_pos = 0;
         self.decoded_pos = resume;
@@ -980,7 +990,7 @@ impl<W: Write> OggOpusStreamWriter<W> {
         Ok(w)
     }
 
-    /// Appends one Opus packet, as [`OggOpusWriter::push`](super::OggOpusWriter::push)
+    /// Appends one Opus packet, as [`OggOpusWriter::try_push`](super::OggOpusWriter::try_push)
     /// does, and writes any page it completes.
     ///
     /// `last` marks the final packet and closes the stream with the EOS flag.

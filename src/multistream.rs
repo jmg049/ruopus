@@ -7,7 +7,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::decoder::OpusDecoder;
+use crate::decoder::{ConfigError, OpusDecoder};
 use crate::packet::{Packet, PacketError};
 
 /// A multistream Opus decoder.
@@ -24,28 +24,30 @@ impl MultistreamDecoder {
     /// `coupled` stereo) mapped onto `mapping.len()` output channels;
     /// `mapping[ch]` selects a decoded channel index or 255 for silence.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics on invalid layouts (RFC 7845 §5.1.1 limits) or rates.
-    #[must_use]
-    pub fn with_rate(fs_hz: u32, streams: usize, coupled: usize, mapping: &[u8]) -> Self {
-        assert!(streams >= 1 && coupled <= streams && streams + coupled <= 255);
+    /// [`ConfigError::InvalidMapping`] when the layout breaks the RFC 7845
+    /// §5.1.1 limits; [`ConfigError::InvalidSampleRate`] unless `fs_hz` is
+    /// 48, 24, 16, 12 or 8 kHz.
+    pub fn try_with_rate(fs_hz: u32, streams: usize, coupled: usize, mapping: &[u8]) -> Result<Self, ConfigError> {
+        if streams == 0 || coupled > streams || streams + coupled > 255 {
+            return Err(ConfigError::InvalidMapping);
+        }
         let decoded_channels = (streams + coupled) as u8;
-        assert!(
-            mapping.iter().all(|&m| m == 255 || m < decoded_channels),
-            "mapping entry out of range"
-        );
+        if !mapping.iter().all(|&m| m == 255 || m < decoded_channels) {
+            return Err(ConfigError::InvalidMapping);
+        }
         let mut decoders = Vec::with_capacity(streams);
         for s in 0..streams {
-            decoders.push(OpusDecoder::with_rate(fs_hz, if s < coupled { 2 } else { 1 }));
+            decoders.push(OpusDecoder::try_with_rate(fs_hz, if s < coupled { 2 } else { 1 })?);
         }
-        MultistreamDecoder {
+        Ok(MultistreamDecoder {
             decoders,
             channels: mapping.len(),
             coupled,
             mapping: mapping.to_vec(),
             fs: fs_hz,
-        }
+        })
     }
 
     /// Output channel count.
@@ -81,7 +83,7 @@ impl MultistreamDecoder {
             if *duration.get_or_insert(dur48) != dur48 {
                 return Err(PacketError::InvalidFrameCount);
             }
-            stream_pcm.push(self.decoders[s].decode_parsed(&packet));
+            stream_pcm.push(self.decoders[s].decode_parsed(&packet)?);
         }
         let n = duration.unwrap_or(0) * self.fs as usize / 48_000;
 

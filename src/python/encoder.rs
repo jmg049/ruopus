@@ -102,7 +102,8 @@ impl OpusEncoder {
         if channels != 1 && channels != 2 {
             return Err(PyValueError::new_err("channels must be 1 or 2"));
         }
-        let mut inner = crate::encoder::OpusEncoder::new(channels);
+        let mut inner =
+            crate::encoder::OpusEncoder::try_new(channels).map_err(|e| PyValueError::new_err(e.to_string()))?;
         inner.set_complexity(complexity);
         inner.set_bitrate(bitrate);
         inner.set_dtx(dtx);
@@ -308,13 +309,9 @@ impl OpusEncoder {
 
     #[setter]
     fn set_force_channels(&mut self, force: Option<usize>) -> PyResult<()> {
-        if let Some(n) = force
-            && n != 1
-            && n != 2
-        {
-            return Err(PyValueError::new_err("force_channels must be None, 1, or 2"));
-        }
-        self.inner.set_force_channels(force);
+        self.inner
+            .try_set_force_channels(force)
+            .map_err(|_| PyValueError::new_err("force_channels must be None, 1, or 2"))?;
         self.force_channels = force;
         Ok(())
     }

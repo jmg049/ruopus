@@ -45,20 +45,20 @@ ruopus = "0.1"
 use ruopus::{OpusDecoder, OpusEncoder};
 
 // Encode 48 kHz PCM (one 20 ms frame is 960 samples per channel, interleaved).
-let mut enc = OpusEncoder::new(1); // channels
+let mut enc = OpusEncoder::try_new(1)?; // channels
 enc.set_bitrate(Some(24_000));
 let pcm_960 = vec![0.0f32; 960];
 let packet = enc.encode_auto(&pcm_960, 1275)?; // max_bytes: 3..=1275
 
 // Decode Opus packets to interleaved f32 PCM.
-let mut dec = OpusDecoder::new(1); // channels, must match the encoder
+let mut dec = OpusDecoder::try_with_rate(48_000, 1)?; // rate, channels
 let pcm = dec.decode_packet(&packet)?;
 ```
 
 ```rust
 // Whole Ogg Opus files.
 let (pcm, head) = ruopus::decode_ogg_opus(&bytes)?;
-let ogg = ruopus::encode_ogg_opus(&pcm, 2, 96_000);
+let ogg = ruopus::try_encode_ogg_opus(&pcm, 2, 96_000)?;
 ```
 
 ```rust

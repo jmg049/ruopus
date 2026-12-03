@@ -102,48 +102,69 @@ mod accel {
     }
 
     /// Runs one transform over a scratch copy of `input`, writing `output`
-    /// scaled by `scale`.
-    pub fn run(input: &[(f32, f32)], output: &mut [(f32, f32)], inverse: bool, scale: f32) {
+    /// scaled by `scale`. Returns `false`, with `output` untouched, if the
+    /// planned FFT rejects the buffer.
+    pub fn run(input: &[(f32, f32)], output: &mut [(f32, f32)], inverse: bool, scale: f32) -> bool {
         SCRATCH.with(|scratch| {
             let mut buf = scratch.borrow_mut();
             buf.clear();
             buf.extend(input.iter().map(|&(re, im)| Complex::new(re, im)));
-            PLANS.with(|plans| {
+            // The plan is looked up by the buffer's length, so it always
+            // accepts the buffer.
+            let ok = PLANS.with(|plans| {
                 let mut plans = plans.borrow_mut();
                 let plan = plans
                     .entry(buf.len())
                     .or_insert_with(|| RealFftC2cPlan::<f32>::new(buf.len()));
                 if inverse {
-                    plan.inverse(&mut buf[..]).expect("plan sized to buffer");
+                    plan.inverse(&mut buf[..]).is_ok()
                 } else {
-                    plan.forward(&mut buf[..]).expect("plan sized to buffer");
+                    plan.forward(&mut buf[..]).is_ok()
                 }
             });
-            for (out, c) in output.iter_mut().zip(buf.iter()) {
-                *out = (c.re * scale, c.im * scale);
+            if ok {
+                for (out, c) in output.iter_mut().zip(buf.iter()) {
+                    *out = (c.re * scale, c.im * scale);
+                }
             }
-        });
+            ok
+        })
     }
 }
 
 /// Un-normalised inverse complex FFT: `out[n] = Σ_k in[k]·e^{+2πi kn/N}`.
 #[cfg(feature = "spectrograms")]
 fn fft_inverse(input: &[(f32, f32)], output: &mut [(f32, f32)]) {
-    accel::run(input, output, true, 1.0);
+    if !accel::run(input, output, true, 1.0) {
+        dft_inverse(input, output);
+    }
 }
 
 /// Forward complex FFT scaled by `1/N` (kiss_fft's forward convention in
 /// Opus): `out[k] = (1/N)·Σ_n in[n]·e^{-2πi kn/N}`.
 #[cfg(feature = "spectrograms")]
 fn fft_forward(input: &[(f32, f32)], output: &mut [(f32, f32)]) {
-    accel::run(input, output, false, 1.0 / input.len() as f32);
+    if !accel::run(input, output, false, 1.0 / input.len() as f32) {
+        dft_forward(input, output);
+    }
 }
 
 /// Un-normalised inverse complex FFT: `out[n] = Σ_k in[k]·e^{+2πi kn/N}`.
-///
-/// The seam for an accelerated backend; the built-in evaluation is O(n²).
 #[cfg(not(feature = "spectrograms"))]
 fn fft_inverse(input: &[(f32, f32)], output: &mut [(f32, f32)]) {
+    dft_inverse(input, output);
+}
+
+/// Forward complex FFT scaled by `1/N` (kiss_fft's forward convention in
+/// Opus): `out[k] = (1/N)·Σ_n in[n]·e^{-2πi kn/N}`.
+#[cfg(not(feature = "spectrograms"))]
+fn fft_forward(input: &[(f32, f32)], output: &mut [(f32, f32)]) {
+    dft_forward(input, output);
+}
+
+/// The built-in O(n²) evaluation of [`fft_inverse`]: the whole transform
+/// without the `spectrograms` feature, and the fallback with it.
+fn dft_inverse(input: &[(f32, f32)], output: &mut [(f32, f32)]) {
     let n = input.len();
     let step = 2.0 * core::f64::consts::PI / n as f64;
     for (k, out) in output.iter_mut().enumerate() {
@@ -159,10 +180,9 @@ fn fft_inverse(input: &[(f32, f32)], output: &mut [(f32, f32)]) {
     }
 }
 
-/// Forward complex FFT scaled by `1/N` (kiss_fft's forward convention in
-/// Opus): `out[k] = (1/N)·Σ_n in[n]·e^{-2πi kn/N}`.
-#[cfg(not(feature = "spectrograms"))]
-fn fft_forward(input: &[(f32, f32)], output: &mut [(f32, f32)]) {
+/// The built-in O(n²) evaluation of [`fft_forward`]: the whole transform
+/// without the `spectrograms` feature, and the fallback with it.
+fn dft_forward(input: &[(f32, f32)], output: &mut [(f32, f32)]) {
     let n = input.len();
     let step = 2.0 * core::f64::consts::PI / n as f64;
     let scale = 1.0 / n as f64;

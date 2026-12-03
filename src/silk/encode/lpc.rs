@@ -28,10 +28,11 @@ fn inner_product(a: &[f32], b: &[f32], n: usize) -> f64 {
 /// samples the analysis predicts from). `min_inv_gain` caps the prediction
 /// gain (`1/gain`), bounding the synthesis filter away from instability.
 ///
-/// # Panics
-///
-/// Panics if `a.len() < d`, `d == 0`, `d > 24`, or `x` is shorter than
-/// `nb_subfr * subfr_length`.
+/// The encoder calls it with `d` of 10 or 16, `a` at least that long, and
+/// subframes longer than `d` that `x` holds in full. For any other arguments
+/// (`d` of 0 or over 24, `a` shorter than `d`, `subfr_length <= d`, or `x`
+/// shorter than `nb_subfr * subfr_length`) it sets `a[..d]` (as much of it as
+/// exists) to zero, which is no prediction, and returns the energy of `x`.
 pub(crate) fn burg_modified(
     a: &mut [f32],
     x: &[f32],
@@ -40,15 +41,19 @@ pub(crate) fn burg_modified(
     nb_subfr: usize,
     d: usize,
 ) -> f32 {
-    assert!(d > 0 && d <= 24 && a.len() >= d);
-    assert!(x.len() >= nb_subfr * subfr_length && subfr_length > d);
-    let min_inv_gain = f64::from(min_inv_gain);
-
     // Autocorrelations summed over the subframes. The work vectors are bounded
     // by the maximum LPC order (24), so keep them on the stack - burg runs once
     // per frame and the heap vectors showed up in the profile.
     const MAXD: usize = 24;
-    let c0 = energy(&x[..nb_subfr * subfr_length]);
+    let used = nb_subfr.checked_mul(subfr_length);
+    let valid = (1..=MAXD).contains(&d) && a.len() >= d && subfr_length > d && used.is_some_and(|u| u <= x.len());
+    let (true, Some(used)) = (valid, used) else {
+        let n = d.min(a.len());
+        a[..n].fill(0.0);
+        return energy(x) as f32;
+    };
+    let min_inv_gain = f64::from(min_inv_gain);
+    let c0 = energy(&x[..used]);
     let mut c_first_row = [0.0f64; MAXD];
     for s in 0..nb_subfr {
         let xs = &x[s * subfr_length..];
@@ -220,5 +225,24 @@ mod tests {
         let resid = burg_modified(&mut a, &x, 1.0 / 1e4, n, 1, 10);
         assert!(resid.is_finite() && resid >= 0.0, "resid {resid}");
         assert!(a.iter().all(|v| v.is_finite() && v.abs() < 8.0), "coefs {a:?}");
+    }
+
+    /// Arguments the encoder never passes give zero coefficients instead of
+    /// a panic.
+    #[test]
+    fn bad_arguments_give_no_prediction() {
+        let x: Vec<f32> = (0..80).map(|i| (i as f32 * 0.3).sin()).collect();
+        for (alen, d, subfr, nb) in [
+            (10, 10, 10, 1),
+            (10, 0, 40, 2),
+            (10, 25, 40, 2),
+            (5, 10, 40, 2),
+            (10, 10, 40, 3),
+        ] {
+            let mut a = vec![1.0f32; alen];
+            let e = burg_modified(&mut a, &x, 1.0 / 1e4, subfr, nb, d);
+            assert!(a[..d.min(alen)].iter().all(|&v| v == 0.0), "{alen} {d} {subfr} {nb}");
+            assert!(e.is_finite() && e > 0.0);
+        }
     }
 }

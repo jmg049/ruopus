@@ -12,6 +12,19 @@ use pyo3::types::PyBytes;
 
 use crate::python::numpy_io::{borrow_1d, interleaved_i16_to_numpy};
 
+/// Checks that `len` samples are one SILK packet: one 10 ms frame, or one to
+/// three 20 ms frames.
+fn check_packet_length(len: usize, fs_khz: i32, nb_subfr: usize, what: &str) -> PyResult<()> {
+    let fl = nb_subfr * 5 * fs_khz as usize;
+    let max_frames = if nb_subfr == 2 { 1 } else { 3 };
+    if len == 0 || len % fl != 0 || len / fl > max_frames {
+        return Err(PyValueError::new_err(format!(
+            "{what} length must be 1 to {max_frames} frames of {fl} samples"
+        )));
+    }
+    Ok(())
+}
+
 fn check_silk_config(fs_khz: i32, nb_subfr: usize) -> PyResult<()> {
     if !matches!(fs_khz, 8 | 12 | 16) {
         return Err(PyValueError::new_err("fs_khz must be 8, 12, or 16"));
@@ -44,18 +57,8 @@ pub struct SilkEncoder {
 }
 
 impl SilkEncoder {
-    fn frame_length(&self) -> usize {
-        self.nb_subfr * 5 * self.fs_khz as usize
-    }
-
     fn check_input(&self, len: usize) -> PyResult<()> {
-        let fl = self.frame_length();
-        if len == 0 || len % fl != 0 {
-            return Err(PyValueError::new_err(format!(
-                "input length must be a non-zero multiple of one frame ({fl} samples)"
-            )));
-        }
-        Ok(())
+        check_packet_length(len, self.fs_khz, self.nb_subfr, "input")
     }
 }
 
@@ -65,7 +68,7 @@ impl SilkEncoder {
     #[pyo3(signature = (fs_khz, nb_subfr, *, bitrate = 25_000, complexity = 10))]
     fn new(fs_khz: i32, nb_subfr: usize, bitrate: i32, complexity: u8) -> PyResult<Self> {
         check_silk_config(fs_khz, nb_subfr)?;
-        let mut inner = crate::silk::encode::api::SilkEncoder::new(fs_khz, nb_subfr);
+        let mut inner = crate::silk::encode::api::SilkEncoder::new_unchecked(fs_khz, nb_subfr);
         inner.set_bitrate(bitrate);
         inner.set_complexity(complexity);
         Ok(Self {
@@ -112,8 +115,13 @@ impl SilkEncoder {
     /// Parameters
     /// ----------
     /// pcm : numpy.ndarray
-    ///     1-D ``int16`` PCM at the internal rate; length a multiple of one
-    ///     frame (``nb_subfr * 5 * fs_khz`` samples).
+    ///     1-D ``int16`` PCM at the internal rate: one 10 ms frame, or one to
+    ///     three 20 ms frames (a frame is ``nb_subfr * 5 * fs_khz`` samples).
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If the length is not a valid packet length.
     ///
     /// Returns
     /// -------
@@ -123,7 +131,7 @@ impl SilkEncoder {
     fn encode<'py>(&mut self, py: Python<'py>, pcm: PyReadonlyArray1<'_, i16>) -> PyResult<Bound<'py, PyBytes>> {
         let pcm = borrow_1d(&pcm);
         self.check_input(pcm.len())?;
-        let payload = py.detach(|| self.inner.encode(&pcm));
+        let payload = py.detach(|| self.inner.try_encode(&pcm))?;
         Ok(PyBytes::new(py, &payload))
     }
 
@@ -132,7 +140,7 @@ impl SilkEncoder {
     /// Parameters
     /// ----------
     /// pcm : numpy.ndarray
-    ///     1-D ``int16`` PCM (a whole number of frames).
+    ///     1-D ``int16`` PCM: one 10 ms frame, or one to three 20 ms frames.
     /// max_payload : int
     ///     Byte ceiling for the payload.
     ///
@@ -149,8 +157,11 @@ impl SilkEncoder {
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let pcm = borrow_1d(&pcm);
         self.check_input(pcm.len())?;
-        let payload = py.detach(|| self.inner.encode_capped(&pcm, max_payload));
-        Ok(payload.map(|p| PyBytes::new(py, &p)))
+        match py.detach(|| self.inner.try_encode_capped(&pcm, max_payload)) {
+            Ok(p) => Ok(Some(PyBytes::new(py, &p))),
+            Err(crate::EncodeError::InvalidBudget) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn __repr__(&self) -> String {
@@ -188,7 +199,7 @@ impl SilkStereoEncoder {
     #[pyo3(signature = (fs_khz, nb_subfr, *, bitrate = 25_000, complexity = 10))]
     fn new(fs_khz: i32, nb_subfr: usize, bitrate: i32, complexity: u8) -> PyResult<Self> {
         check_silk_config(fs_khz, nb_subfr)?;
-        let mut inner = crate::silk::encode::api::SilkStereoEncoder::new(fs_khz, nb_subfr);
+        let mut inner = crate::silk::encode::api::SilkStereoEncoder::new_unchecked(fs_khz, nb_subfr);
         inner.set_bitrate(bitrate);
         inner.set_complexity(complexity);
         Ok(Self {
@@ -229,8 +240,13 @@ impl SilkStereoEncoder {
     /// Parameters
     /// ----------
     /// left, right : numpy.ndarray
-    ///     1-D ``int16`` PCM at the internal rate, equal length, a whole number
-    ///     of frames.
+    ///     1-D ``int16`` PCM at the internal rate, equal length: one 10 ms
+    ///     frame, or one to three 20 ms frames.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If the lengths differ or are not a valid packet length.
     ///
     /// Returns
     /// -------
@@ -245,16 +261,11 @@ impl SilkStereoEncoder {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let left = borrow_1d(&left);
         let right = borrow_1d(&right);
-        let fl = self.nb_subfr * 5 * self.fs_khz as usize;
         if left.len() != right.len() {
             return Err(PyValueError::new_err("left and right must have equal length"));
         }
-        if left.is_empty() || left.len() % fl != 0 {
-            return Err(PyValueError::new_err(format!(
-                "channel length must be a non-zero multiple of one frame ({fl} samples)"
-            )));
-        }
-        let payload = py.detach(|| self.inner.encode(&left, &right));
+        check_packet_length(left.len(), self.fs_khz, self.nb_subfr, "channel")?;
+        let payload = py.detach(|| self.inner.try_encode(&left, &right))?;
         Ok(PyBytes::new(py, &payload))
     }
 
@@ -389,6 +400,11 @@ impl SilkDecoder {
     ///     Decoder control parameters.
     /// new_packet : bool, optional
     ///     Whether this begins a new packet. Defaults to ``True``.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If a field of ``ctl`` is out of range.
     #[pyo3(signature = (data, ctl, new_packet = true) -> "numpy.typing.NDArray[numpy.int16]")]
     fn decode<'py>(
         &mut self,
@@ -402,8 +418,9 @@ impl SilkDecoder {
         let mut out = Vec::new();
         py.detach(|| {
             let mut dec = crate::range::RangeDecoder::new(&owned);
-            self.inner.decode(&mut dec, &ctl.inner, new_packet, &mut out);
-        });
+            self.inner.try_decode(&mut dec, &ctl.inner, new_packet, &mut out)
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
         interleaved_i16_to_numpy(py, out, channels)
     }
 
@@ -417,6 +434,11 @@ impl SilkDecoder {
     ///     Decoder control parameters.
     /// new_packet : bool, optional
     ///     Whether this begins a new packet. Defaults to ``True``.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If a field of ``ctl`` is out of range.
     #[pyo3(signature = (data, ctl, new_packet = true) -> "numpy.typing.NDArray[numpy.int16]")]
     fn decode_fec<'py>(
         &mut self,
@@ -430,8 +452,9 @@ impl SilkDecoder {
         let mut out = Vec::new();
         py.detach(|| {
             let mut dec = crate::range::RangeDecoder::new(&owned);
-            self.inner.decode_fec(&mut dec, &ctl.inner, new_packet, &mut out);
-        });
+            self.inner.try_decode_fec(&mut dec, &ctl.inner, new_packet, &mut out)
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
         interleaved_i16_to_numpy(py, out, channels)
     }
 
@@ -441,11 +464,17 @@ impl SilkDecoder {
     /// ----------
     /// ctl : DecControl
     ///     Decoder control parameters.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If a field of ``ctl`` is out of range.
     #[pyo3(signature = (ctl) -> "numpy.typing.NDArray[numpy.int16]")]
     fn decode_lost<'py>(&mut self, py: Python<'py>, ctl: DecControl) -> PyResult<Bound<'py, PyArray2<i16>>> {
         let channels = ctl.inner.channels_api.max(1);
         let mut out = Vec::new();
-        py.detach(|| self.inner.decode_lost(&ctl.inner, &mut out));
+        py.detach(|| self.inner.try_decode_lost(&ctl.inner, &mut out))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         interleaved_i16_to_numpy(py, out, channels)
     }
 

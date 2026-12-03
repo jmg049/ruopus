@@ -82,7 +82,7 @@ fn signal(rng: &mut Rng, n: usize, ch: usize) -> Vec<f32> {
     out
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let iters: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(50_000);
     let mut rng = Rng(0xDEAD_BEEF_CAFE_F00D);
 
@@ -91,8 +91,8 @@ fn main() {
     let mut fails = 0u64;
     for it in 0..iters {
         let ch = 1 + rng.below(2) as usize;
-        let mut enc = OpusEncoder::new(ch);
-        let mut dec = OpusDecoder::new(ch);
+        let mut enc = OpusEncoder::try_new(ch)?;
+        let mut dec = OpusDecoder::try_with_rate(48_000, ch)?;
         enc.set_bandwidth(BANDWIDTHS[rng.below(5) as usize]);
         let br = 6_000 + rng.below(200_000);
         enc.set_bitrate(if rng.below(4) == 0 { None } else { Some(br as u32) });
@@ -149,4 +149,5 @@ fn main() {
     if fails > 0 {
         std::process::exit(1);
     }
+    Ok(())
 }

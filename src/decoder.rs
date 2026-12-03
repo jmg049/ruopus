@@ -4,7 +4,7 @@
 //!
 //! Output is 48 kHz interleaved f32 (the float build's native form);
 //! [`OpusDecoder::decode_packet_i16`] converts to s16. Packet-loss concealment
-//! is implemented for SILK, CELT and hybrid (see [`OpusDecoder::decode_lost`]);
+//! is implemented for SILK, CELT and hybrid (see [`OpusDecoder::try_decode_lost`]);
 //! the one part still missing is the brief inter-mode concealment cross-fade, so
 //! a SILK/CELT mode switch across a lost packet fades from silence over 2.5 ms
 //! at the boundary, which never affects the entropy stream.
@@ -71,33 +71,81 @@ pub struct OpusDecoder {
     final_range: u32,
 }
 
-impl OpusDecoder {
-    /// Creates a decoder producing `channels` (1 or 2) at 48 kHz.
-    ///
-    /// # Panics
-    ///
-    /// Panics unless `channels` is 1 or 2.
-    #[must_use]
-    pub fn new(channels: usize) -> Self {
-        Self::with_rate(48_000, channels)
-    }
+/// Why a setting or argument was rejected: a decoder or encoder setting, or
+/// a field of a header or TOC byte being built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// The channel count is not 1 or 2.
+    InvalidChannels,
+    /// The sample rate is not 48, 24, 16, 12 or 8 kHz.
+    InvalidSampleRate,
+    /// A multistream layout breaks the RFC 7845 §5.1.1 limits: no streams,
+    /// more coupled streams than streams, more than 255 decoded channels, or
+    /// a mapping entry that is neither 255 nor a decoded channel index.
+    InvalidMapping,
+    /// A TOC field is out of range: the configuration is over 31 or the
+    /// frame count code is over 3.
+    InvalidToc,
+    /// A SILK encoder setting is out of range: the internal rate is not 8,
+    /// 12 or 16 kHz, or the subframe count is not 2 (10 ms) or 4 (20 ms).
+    InvalidSilkConfig,
+    /// A SILK decoder control is out of range: a channel count is not 1 or
+    /// 2, the internal rate is not 8, 12 or 16 kHz, the output rate is not
+    /// one of the five Opus rates, or the packet duration is not 10, 20, 40
+    /// or 60 ms. Also returned when the controls ask for a second coded
+    /// channel in the middle of a packet.
+    InvalidSilkDecControl,
+}
 
-    /// Creates a decoder producing `channels` at `fs_hz`
+impl core::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            ConfigError::InvalidChannels => "channel count must be 1 or 2",
+            ConfigError::InvalidSampleRate => "sample rate must be 48000, 24000, 16000, 12000 or 8000 Hz",
+            ConfigError::InvalidMapping => "invalid multistream layout",
+            ConfigError::InvalidToc => "TOC configuration must be 0..=31 and frame count code 0..=3",
+            ConfigError::InvalidSilkConfig => {
+                "SILK internal rate must be 8, 12 or 16 kHz and subframe count 2 (10 ms) or 4 (20 ms)"
+            },
+            ConfigError::InvalidSilkDecControl => "SILK decoder controls are out of range or changed within a packet",
+        })
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for ConfigError {}
+
+/// Whether `fs_hz` is one of the five Opus output rates.
+pub(crate) const fn is_opus_rate(fs_hz: u32) -> bool {
+    matches!(fs_hz, 48_000 | 24_000 | 16_000 | 12_000 | 8_000)
+}
+
+/// The longest concealment request, in 48 kHz samples: 120 ms, the longest
+/// Opus packet.
+const MAX_LOST_48K: usize = 5760;
+
+impl OpusDecoder {
+    /// Creates a decoder producing `channels` (1 or 2) at `fs_hz`
     /// (48/24/16/12/8 kHz).
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics on unsupported rates or channel counts.
-    #[must_use]
-    pub fn with_rate(fs_hz: u32, channels: usize) -> Self {
-        assert!(channels == 1 || channels == 2);
-        assert!(matches!(fs_hz, 48_000 | 24_000 | 16_000 | 12_000 | 8_000));
-        OpusDecoder {
+    /// [`ConfigError::InvalidChannels`] unless `channels` is 1 or 2;
+    /// [`ConfigError::InvalidSampleRate`] for any other rate.
+    pub fn try_with_rate(fs_hz: u32, channels: usize) -> Result<Self, ConfigError> {
+        if channels != 1 && channels != 2 {
+            return Err(ConfigError::InvalidChannels);
+        }
+        if !is_opus_rate(fs_hz) {
+            return Err(ConfigError::InvalidSampleRate);
+        }
+        Ok(OpusDecoder {
             channels,
             fs: fs_hz,
             ds: (48_000 / fs_hz) as usize,
             silk: SilkDecoder::new(),
-            celt: CeltDecoder::with_rate(channels, fs_hz),
+            celt: CeltDecoder::try_with_rate(channels, fs_hz)?,
             stream_channels: channels,
             prev_mode: None,
             prev_redundancy: false,
@@ -105,7 +153,7 @@ impl OpusDecoder {
             last_frame_size: 120,
             last_silk_ctl: None,
             final_range: 0,
-        }
+        })
     }
 
     /// The bit-exactness oracle.
@@ -125,15 +173,21 @@ impl OpusDecoder {
         // frame of the last good packet's duration (comfort noise after
         // the concealment fades out).
         if data.len() <= 1 {
-            return Ok(self.decode_lost(self.last_frame_size / self.ds));
+            return self.conceal(self.last_frame_size / self.ds);
         }
         let packet = Packet::parse(data)?;
-        Ok(self.decode_parsed(&packet))
+        self.decode_parsed(&packet)
     }
 
     /// Decodes an already-parsed packet (the multistream layer parses
     /// self-delimited packets itself).
-    pub(crate) fn decode_parsed(&mut self, packet: &Packet) -> Vec<f32> {
+    ///
+    /// # Errors
+    ///
+    /// [`PacketError::InvalidFrameSize`] if a CELT frame size taken from the
+    /// TOC is not one CELT codes. Every valid TOC gives one, so this does not
+    /// happen in practice.
+    pub(crate) fn decode_parsed(&mut self, packet: &Packet) -> Result<Vec<f32>, PacketError> {
         let toc = packet.toc();
         self.stream_channels = usize::from(toc.channels());
 
@@ -144,10 +198,10 @@ impl OpusDecoder {
                 toc.mode(),
                 toc.bandwidth(),
                 toc.frame_size().samples_per_channel_48k(),
-            );
+            )?;
             out.extend_from_slice(&pcm);
         }
-        out
+        Ok(out)
     }
 
     /// Like [`decode_packet`](Self::decode_packet) but converting to s16
@@ -164,16 +218,39 @@ impl OpusDecoder {
             .collect())
     }
 
-    /// Conceals one lost packet of `frame_size` samples per channel
-    /// (10-60 ms). CELT concealment extrapolates the last pitch period; SILK and
-    /// hybrid concealment extrapolate the previous frame's LTP/LPC model over a
-    /// decaying excitation. The final range of a concealed packet is 0.
+    /// Conceals one lost packet of `frame_size` samples per channel at the
+    /// output rate. CELT concealment extrapolates the last pitch period; SILK
+    /// and hybrid concealment extrapolate the previous frame's LTP/LPC model
+    /// over a decaying excitation. The final range of a concealed packet is 0.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `frame_size` does not correspond to 2.5-60 ms at 48 kHz.
-    #[must_use]
-    pub fn decode_lost(&mut self, frame_size: usize) -> Vec<f32> {
+    /// [`PacketError::InvalidFrameSize`] unless `frame_size` is a whole
+    /// number of 2.5 ms steps at the output rate (120 samples at 48 kHz, 20 at
+    /// 8 kHz) and at most 120 ms. Nothing is decoded then.
+    pub fn try_decode_lost(&mut self, frame_size: usize) -> Result<Vec<f32>, PacketError> {
+        let frame_size_48k = self.frame_size_48k(frame_size)?;
+        self.conceal(frame_size_48k / self.ds)
+    }
+
+    /// `frame_size` samples per channel at the output rate, converted to
+    /// 48 kHz samples, if it is a whole number of 2.5 ms steps up to 120 ms.
+    fn frame_size_48k(&self, frame_size: usize) -> Result<usize, PacketError> {
+        match frame_size.checked_mul(self.ds) {
+            Some(n) if n % F2_5 == 0 && n <= MAX_LOST_48K => Ok(n),
+            _ => Err(PacketError::InvalidFrameSize),
+        }
+    }
+
+    /// Concealment for `frame_size` samples per channel at the output rate,
+    /// which must be a whole number of 2.5 ms steps.
+    ///
+    /// # Errors
+    ///
+    /// [`PacketError::InvalidFrameSize`] if a CELT concealment chunk is not a
+    /// size CELT codes. The chunks are quantised to such sizes, so this does
+    /// not happen in practice.
+    fn conceal(&mut self, frame_size: usize) -> Result<Vec<f32>, PacketError> {
         let channels = self.channels;
         let ds = self.ds;
         // Work in 48 kHz units internally (the TOC's units).
@@ -205,7 +282,9 @@ impl OpusDecoder {
                     payload_size_ms: 10.max(1000 * n / 48000),
                     ..base_ctl
                 };
-                self.silk.decode_lost(&ctl, &mut silk_out);
+                // The controls come from the TOC and the decoder's own rate and
+                // channels, so they are always in range and this cannot fail.
+                let _ = self.silk.try_decode_lost(&ctl, &mut silk_out);
                 for (o, &s) in out[done / ds * channels..].iter_mut().zip(silk_out.iter()) {
                     *o += f32::from(s) / 32768.0;
                 }
@@ -229,7 +308,7 @@ impl OpusDecoder {
                         n = F5;
                     }
                 }
-                let pcm = self.celt.decode_lost(n, 0, self.prev_end);
+                let pcm = self.celt.try_decode_lost(n, 0, self.prev_end)?;
                 out[done / ds * channels..(done + n) / ds * channels].copy_from_slice(&pcm);
                 done += n;
             }
@@ -237,7 +316,7 @@ impl OpusDecoder {
             let mut done = 0usize;
             while done < frame_size {
                 let n = (frame_size - done).min(F20);
-                let pcm = self.celt.decode_lost(n, 17, self.prev_end);
+                let pcm = self.celt.try_decode_lost(n, 17, self.prev_end)?;
                 for (o, &v) in out[done / ds * channels..].iter_mut().zip(pcm.iter()) {
                     *o += v;
                 }
@@ -245,7 +324,7 @@ impl OpusDecoder {
             }
         }
         self.final_range = 0;
-        out
+        Ok(out)
     }
 
     /// Decodes the in-band FEC (LBRR) data of `data` to recover a lost
@@ -256,25 +335,24 @@ impl OpusDecoder {
     ///
     /// # Errors
     ///
-    /// Returns the packet-layer error for malformed packets.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `frame_size` does not correspond to 2.5-60 ms at 48 kHz.
+    /// Returns the packet-layer error for malformed packets, and
+    /// [`PacketError::InvalidFrameSize`] when `frame_size` is not a whole
+    /// number of 2.5 ms steps at the output rate up to 120 ms (see
+    /// [`try_decode_lost`](Self::try_decode_lost)).
     pub fn decode_fec(&mut self, data: &[u8], frame_size: usize) -> Result<Vec<f32>, PacketError> {
+        let frame_size = self.frame_size_48k(frame_size)?;
         let packet = Packet::parse(data)?;
         let toc = packet.toc();
         let ds = self.ds;
-        let frame_size = frame_size * ds;
         let packet_frame_size = toc.frame_size().samples_per_channel_48k();
 
         // No FEC possible: run plain concealment.
         if frame_size < packet_frame_size || toc.mode() == Mode::CeltOnly || self.prev_mode == Some(Mode::CeltOnly) {
-            return Ok(self.decode_lost(frame_size / ds));
+            return self.conceal(frame_size / ds);
         }
 
         // Conceal everything except the FEC'd duration.
-        let mut out = self.decode_lost((frame_size - packet_frame_size) / ds);
+        let mut out = self.conceal((frame_size - packet_frame_size) / ds)?;
 
         // Decode the LBRR data of the first frame.
         self.stream_channels = usize::from(toc.channels());
@@ -298,7 +376,9 @@ impl OpusDecoder {
             payload_size_ms,
         };
         let mut silk_out: Vec<i16> = Vec::new();
-        self.silk.decode_fec(&mut dec, &ctl, true, &mut silk_out);
+        // The controls come from the TOC and the decoder's own rate and
+        // channels, so they are always in range and this cannot fail.
+        let _ = self.silk.try_decode_fec(&mut dec, &ctl, true, &mut silk_out);
         self.last_silk_ctl = Some(ctl);
 
         let base = out.len();
@@ -309,7 +389,7 @@ impl OpusDecoder {
         // The CELT half of a hybrid frame has no FEC: conceal it.
         if mode == Mode::Hybrid {
             let celt_end = end_band(toc.bandwidth());
-            let pcm = self.celt.decode_lost(packet_frame_size, 17, celt_end);
+            let pcm = self.celt.try_decode_lost(packet_frame_size, 17, celt_end)?;
             for (o, &v) in out[base..].iter_mut().zip(pcm.iter()) {
                 *o += v;
             }
@@ -325,7 +405,17 @@ impl OpusDecoder {
 
     /// Decodes one frame, normal path (no FEC, no loss).
     #[allow(clippy::too_many_lines, reason = "the full frame decode sequence")]
-    fn decode_frame(&mut self, data: &[u8], mode: Mode, bandwidth: Bandwidth, frame_size: usize) -> Vec<f32> {
+    /// # Errors
+    ///
+    /// [`PacketError::InvalidFrameSize`] if a CELT frame size is not one CELT
+    /// codes, which a TOC cannot produce.
+    fn decode_frame(
+        &mut self,
+        data: &[u8],
+        mode: Mode,
+        bandwidth: Bandwidth,
+        frame_size: usize,
+    ) -> Result<Vec<f32>, PacketError> {
         let channels = self.channels;
         let ds = self.ds;
         let n_fs = frame_size / ds;
@@ -344,7 +434,7 @@ impl OpusDecoder {
         let mut pcm_transition = vec![0.0f32; f5 * channels];
         if transition && mode == Mode::CeltOnly {
             let n = F5.min(frame_size);
-            let t = self.decode_lost(n / ds);
+            let t = self.conceal(n / ds)?;
             pcm_transition[..n / ds * channels].copy_from_slice(&t);
         }
 
@@ -375,7 +465,9 @@ impl OpusDecoder {
             let mut silk_out: Vec<i16> = Vec::new();
             let n_calls = payload_size_ms.div_ceil(20).max(1);
             for call in 0..n_calls {
-                self.silk.decode(&mut dec, &ctl, call == 0, &mut silk_out);
+                // The controls come from the TOC and the decoder's own rate and
+                // channels, so they are always in range and this cannot fail.
+                let _ = self.silk.try_decode(&mut dec, &ctl, call == 0, &mut silk_out);
             }
             self.last_silk_ctl = Some(ctl);
             debug_assert_eq!(silk_out.len(), n_fs * channels);
@@ -409,11 +501,16 @@ impl OpusDecoder {
                     len = 0;
                     redundancy_bytes = 0;
                     redundancy = false;
-                } else {
+                } else if dec.try_shrink_storage(len_after as usize).is_ok() {
+                    // CELT's raw bits now stay out of the redundant tail.
                     len = len_after as usize;
                     redundancy_bytes = rb as usize;
-                    // Keep CELT's raw bits out of the redundant tail.
-                    dec.shrink_storage(len);
+                } else {
+                    // Not reached: `len_after` is at most `len` and CELT has
+                    // read no raw bits yet. Treated like the check above.
+                    len = 0;
+                    redundancy_bytes = 0;
+                    redundancy = false;
                 }
             }
         }
@@ -422,7 +519,7 @@ impl OpusDecoder {
         let transition = transition && !redundancy;
         if transition && mode != Mode::CeltOnly && self.prev_mode == Some(Mode::CeltOnly) {
             let n = F5.min(frame_size);
-            let pcm = self.celt.decode_lost(n, 0, self.prev_end);
+            let pcm = self.celt.try_decode_lost(n, 0, self.prev_end)?;
             pcm_transition[..n / ds * channels].copy_from_slice(&pcm);
         }
         let start_band = if mode == Mode::CeltOnly { 0 } else { 17 };
@@ -438,7 +535,7 @@ impl OpusDecoder {
             let mut rdec = RangeDecoder::new(tail);
             redundant_audio =
                 self.celt
-                    .decode_frame(&mut rdec, redundancy_bytes, F5, self.stream_channels, 0, celt_end);
+                    .try_decode_frame(&mut rdec, redundancy_bytes, F5, self.stream_channels, 0, celt_end)?;
             redundant_rng = rdec.range_size();
         }
 
@@ -446,16 +543,16 @@ impl OpusDecoder {
             let celt_frame_size = F20.min(frame_size);
             // Discard stale CELT state on a mode change.
             if self.prev_mode.is_some_and(|prev| prev != mode) && !self.prev_redundancy {
-                self.celt = CeltDecoder::with_rate(channels, self.fs);
+                self.celt.reset();
             }
-            pcm = self.celt.decode_frame(
+            pcm = self.celt.try_decode_frame(
                 &mut dec,
                 len,
                 celt_frame_size,
                 self.stream_channels,
                 start_band,
                 celt_end,
-            );
+            )?;
             if celt_frame_size < frame_size {
                 pcm.resize(n_fs * channels, 0.0);
             }
@@ -467,7 +564,7 @@ impl OpusDecoder {
                 let mut sdec = RangeDecoder::new(&silence);
                 let fade = self
                     .celt
-                    .decode_frame(&mut sdec, 2, F2_5, self.stream_channels, 0, celt_end);
+                    .try_decode_frame(&mut sdec, 2, F2_5, self.stream_channels, 0, celt_end)?;
                 pcm[..f2_5 * channels].copy_from_slice(&fade);
             }
         }
@@ -482,12 +579,12 @@ impl OpusDecoder {
         // 5 ms redundant frame for SILK → CELT (fresh CELT state), faded
         // in over the last 2.5 ms of the frame.
         if redundancy && !celt_to_silk {
-            self.celt = CeltDecoder::with_rate(channels, self.fs);
+            self.celt.reset();
             let tail = &data[data.len() - redundancy_bytes..];
             let mut rdec = RangeDecoder::new(tail);
             redundant_audio =
                 self.celt
-                    .decode_frame(&mut rdec, redundancy_bytes, F5, self.stream_channels, 0, celt_end);
+                    .try_decode_frame(&mut rdec, redundancy_bytes, F5, self.stream_channels, 0, celt_end)?;
             redundant_rng = rdec.range_size();
             let off = channels * (n_fs - f2_5);
             let faded: Vec<f32> = {
@@ -541,7 +638,7 @@ impl OpusDecoder {
         self.prev_end = celt_end;
         self.last_frame_size = frame_size;
         self.prev_redundancy = redundancy && !celt_to_silk;
-        pcm
+        Ok(pcm)
     }
 }
 
@@ -552,8 +649,7 @@ pub enum OggDecodeError {
     Container(crate::ogg::OggOpusError),
     /// An audio packet violates RFC 6716 framing.
     Packet(PacketError),
-    /// Channel mapping families other than 0 need a multistream decoder
-    /// (not yet implemented).
+    /// The header describes a channel layout that no decoder can be built for.
     UnsupportedMapping,
 }
 
@@ -563,7 +659,7 @@ impl core::fmt::Display for OggDecodeError {
             OggDecodeError::Container(e) => write!(f, "Ogg Opus container error: {e}"),
             OggDecodeError::Packet(e) => write!(f, "Opus packet error: {e}"),
             OggDecodeError::UnsupportedMapping => {
-                write!(f, "channel mapping families other than 0 are not supported yet")
+                write!(f, "unsupported channel layout")
             },
         }
     }
@@ -590,7 +686,7 @@ pub fn decode_ogg_opus(data: &[u8]) -> Result<(Vec<f32>, crate::ogg::OpusHead), 
     let head = reader.head().clone();
     let channels = usize::from(head.channel_count);
 
-    let mut decoder = OggChannelDecoder::new(&head);
+    let mut decoder = OggChannelDecoder::try_new(&head).map_err(|_| OggDecodeError::UnsupportedMapping)?;
 
     let mut pcm: Vec<f32> = Vec::new();
     let mut final_granule = 0u64;
@@ -625,23 +721,24 @@ pub(crate) enum OggChannelDecoder {
 
 impl OggChannelDecoder {
     /// A fresh 48 kHz decoder for the stream `head` describes.
-    pub(crate) fn new(head: &crate::ogg::OpusHead) -> Self {
-        match &head.channel_mapping {
-            crate::ogg::ChannelMapping::Family0 => Self::Single(alloc::boxed::Box::new(OpusDecoder::new(usize::from(
-                head.channel_count,
-            )))),
+    pub(crate) fn try_new(head: &crate::ogg::OpusHead) -> Result<Self, ConfigError> {
+        Ok(match &head.channel_mapping {
+            crate::ogg::ChannelMapping::Family0 => Self::Single(alloc::boxed::Box::new(OpusDecoder::try_with_rate(
+                48_000,
+                usize::from(head.channel_count),
+            )?)),
             crate::ogg::ChannelMapping::Table {
                 stream_count,
                 coupled_count,
                 mapping,
                 ..
-            } => Self::Multi(crate::multistream::MultistreamDecoder::with_rate(
+            } => Self::Multi(crate::multistream::MultistreamDecoder::try_with_rate(
                 48_000,
                 usize::from(*stream_count),
                 usize::from(*coupled_count),
                 mapping,
-            )),
-        }
+            )?),
+        })
     }
 
     /// Decodes one packet to interleaved 48 kHz f32.

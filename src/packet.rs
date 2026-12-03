@@ -142,14 +142,15 @@ impl Toc {
 
     /// Builds a TOC byte from its three fields.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `config > 31` or `frame_count_code > 3`.
-    #[must_use]
-    pub fn from_parts(config: u8, stereo: bool, frame_count_code: u8) -> Self {
-        assert!(config < 32, "config must be 0..32");
-        assert!(frame_count_code < 4, "frame count code must be 0..4");
-        Toc((config << 3) | (u8::from(stereo) << 2) | frame_count_code)
+    /// [`ConfigError::InvalidToc`](crate::ConfigError::InvalidToc) if
+    /// `config > 31` or `frame_count_code > 3`.
+    pub const fn try_from_parts(config: u8, stereo: bool, frame_count_code: u8) -> Result<Self, crate::ConfigError> {
+        if config > 31 || frame_count_code > 3 {
+            return Err(crate::ConfigError::InvalidToc);
+        }
+        Ok(Toc((config << 3) | ((stereo as u8) << 2) | frame_count_code))
     }
 
     /// The raw TOC byte.
@@ -262,6 +263,11 @@ pub enum PacketError {
     /// A CBR code 3 packet's payload is not an exact multiple of the frame
     /// count \[R6\].
     CbrPayloadNotDivisible,
+    /// A frame size asked of the decoder for concealment or FEC is not a
+    /// whole number of 2.5 ms steps, or is longer than 120 ms. The low-level
+    /// [`CeltDecoder`](crate::celt::decoder::CeltDecoder) returns it for a
+    /// frame size other than 120, 240, 480 or 960 samples at 48 kHz.
+    InvalidFrameSize,
 }
 
 impl fmt::Display for PacketError {
@@ -274,6 +280,9 @@ impl fmt::Display for PacketError {
             PacketError::InvalidFrameCount => "frame count is zero or exceeds 120 ms [R5]",
             PacketError::InvalidPadding => "padding overruns the packet [R6/R7]",
             PacketError::CbrPayloadNotDivisible => "CBR payload is not a multiple of the frame count [R6]",
+            PacketError::InvalidFrameSize => {
+                "frame size must be a whole number of 2.5 ms steps, at most 120 ms (CELT: 2.5, 5, 10 or 20 ms)"
+            },
         };
         f.write_str(msg)
     }

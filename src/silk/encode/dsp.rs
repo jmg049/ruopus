@@ -115,9 +115,14 @@ pub(crate) fn lpc_analysis_filter_flp(r: &mut [f32], a: &[f32], s: &[f32], lengt
 /// Const-order LPC analysis filter inner loop (fully unrolled by the compiler).
 #[inline]
 fn filter_n<const N: usize>(r: &mut [f32], a: &[f32], s: &[f32], length: usize) {
-    let a: &[f32; N] = a[..N].try_into().expect("a has at least N coefficients");
-    for ix in N..length {
-        let hist: &[f32; N] = s[ix - N..ix].try_into().expect("window is N wide");
+    let Some(a) = a.first_chunk::<N>() else {
+        return filter_dyn(r, a, s, length, N);
+    };
+    // Window `w` of `s.windows(N)` is `s[ix - N..ix]` for `ix = w + N`.
+    for (ix, win) in (N..length).zip(s.windows(N)) {
+        let Ok(hist) = <&[f32; N]>::try_from(win) else {
+            continue;
+        };
         let mut pred = 0.0f32;
         for j in 0..N {
             pred += hist[N - 1 - j] * a[j];

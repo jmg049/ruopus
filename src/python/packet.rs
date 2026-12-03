@@ -39,15 +39,9 @@ impl Toc {
     ///     If ``config > 31`` or ``frame_count_code > 3``.
     #[staticmethod]
     fn from_parts(config: u8, stereo: bool, frame_count_code: u8) -> PyResult<Self> {
-        if config > 31 {
-            return Err(PyValueError::new_err("config must be 0..=31"));
-        }
-        if frame_count_code > 3 {
-            return Err(PyValueError::new_err("frame_count_code must be 0..=3"));
-        }
-        Ok(Self {
-            inner: crate::packet::Toc::from_parts(config, stereo, frame_count_code),
-        })
+        crate::packet::Toc::try_from_parts(config, stereo, frame_count_code)
+            .map(|inner| Self { inner })
+            .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     /// The raw TOC byte.

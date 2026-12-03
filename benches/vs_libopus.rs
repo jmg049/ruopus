@@ -66,7 +66,34 @@ fn xrt(ns_per_frame: f64) -> f64 {
     0.02 / (ns_per_frame / 1e9) // 20 ms of audio per frame
 }
 
-fn main() {
+/// A libopus encoder for the comparison, with the bench settings; `None`
+/// keeps libopus's default complexity.
+fn libopus_encoder(
+    app: Application,
+    br: u32,
+    bw: Bandwidth,
+    complexity: Option<i32>,
+) -> Result<opus::Encoder, opus::Error> {
+    let mut e = opus::Encoder::new(FS as u32, Channels::Mono, app)?;
+    e.set_bitrate(Bitrate::Bits(br as i32))?;
+    e.set_bandwidth(bw)?;
+    e.set_vbr(true)?;
+    if let Some(c) = complexity {
+        e.set_complexity(c)?;
+    }
+    Ok(e)
+}
+
+/// A ruopus encoder with the bench settings.
+fn our_encoder(bw: Bandwidth, br: u32, complexity: u8) -> Result<ruopus::OpusEncoder, ruopus::ConfigError> {
+    let mut oe = ruopus::OpusEncoder::try_new(1)?;
+    oe.set_bandwidth(our_bw(bw));
+    oe.set_bitrate(Some(br));
+    oe.set_complexity(complexity);
+    Ok(oe)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pcm = signal();
     let frames: Vec<&[f32]> = pcm.chunks_exact(FRAME).collect();
     let nframes = frames.len();
@@ -83,36 +110,42 @@ fn main() {
         ("CELT  FB  64k", Bandwidth::Fullband, 64_000, Application::Audio),
     ];
 
+    // The timed closures cannot return errors. Every decoder and encoder they
+    // build is built once here first with `?`, so a closure that fails to
+    // build one has already been ruled out; it would return without timing.
+
     // ---- DECODE ----
     println!("DECODE                ruopus            libopus 1.6     speedup");
     for &(label, bw, br, app) in &configs {
         // Reference packets: encode the signal once with libopus.
-        let mut refenc = opus::Encoder::new(FS as u32, Channels::Mono, app).unwrap();
-        refenc.set_bitrate(Bitrate::Bits(br as i32)).unwrap();
-        refenc.set_bandwidth(bw).unwrap();
-        refenc.set_vbr(true).unwrap();
+        let mut refenc = libopus_encoder(app, br, bw, None)?;
         let packets: Vec<Vec<u8>> = frames
             .iter()
-            .map(|f| refenc.encode_vec_float(f, 1275).unwrap())
-            .collect();
+            .map(|f| refenc.encode_vec_float(f, 1275))
+            .collect::<Result<_, _>>()?;
 
-        let mut od = ruopus::OpusDecoder::new(1);
+        let mut od = ruopus::OpusDecoder::try_with_rate(FS as u32, 1)?;
         for p in &packets {
             let _ = od.decode_packet(p);
         }
         let ours = time_per_frame(nframes, || {
-            let mut od = ruopus::OpusDecoder::new(1);
+            let Ok(mut od) = ruopus::OpusDecoder::try_with_rate(FS as u32, 1) else {
+                return;
+            };
             for p in &packets {
-                black_box(od.decode_packet(black_box(p)).unwrap());
+                let _ = black_box(od.decode_packet(black_box(p)));
             }
         });
 
         let mut buf = vec![0.0f32; FRAME * 6];
+        drop(opus::Decoder::new(FS as u32, Channels::Mono)?);
         let theirs = time_per_frame(nframes, || {
-            let mut d = opus::Decoder::new(FS as u32, Channels::Mono).unwrap();
+            let Ok(mut d) = opus::Decoder::new(FS as u32, Channels::Mono) else {
+                return;
+            };
             for p in &packets {
-                let n = d.decode_float(black_box(p), &mut buf, false).unwrap();
-                black_box(&buf[..n]);
+                let n = d.decode_float(black_box(p), &mut buf, false);
+                let _ = black_box((&buf, n));
             }
         });
         println!(
@@ -131,38 +164,33 @@ fn main() {
     // against libopus's stripped-down complexity-0 mode.
     println!("\nENCODE             ruopus c0 / libopus c0      ruopus c10 / libopus c10");
     for &(label, bw, br, app) in &configs {
-        let bench_ours = |complexity: u8| -> f64 {
-            let mut oe = ruopus::OpusEncoder::new(1);
-            oe.set_bandwidth(our_bw(bw));
-            oe.set_bitrate(Some(br));
-            oe.set_complexity(complexity);
+        let bench_ours = |complexity: u8| -> Result<f64, ruopus::ConfigError> {
+            let mut oe = our_encoder(bw, br, complexity)?;
             for f in &frames {
                 let _ = oe.encode_auto(f, 1275); // warm up
             }
-            time_per_frame(nframes, || {
-                let mut oe = ruopus::OpusEncoder::new(1);
-                oe.set_bandwidth(our_bw(bw));
-                oe.set_bitrate(Some(br));
-                oe.set_complexity(complexity);
+            Ok(time_per_frame(nframes, || {
+                let Ok(mut oe) = our_encoder(bw, br, complexity) else {
+                    return;
+                };
                 for f in &frames {
-                    black_box(oe.encode_auto(black_box(f), 1275).unwrap());
+                    let _ = black_box(oe.encode_auto(black_box(f), 1275));
                 }
-            })
+            }))
         };
-        let bench_libopus = |complexity: i32| -> f64 {
-            time_per_frame(nframes, || {
-                let mut e = opus::Encoder::new(FS as u32, Channels::Mono, app).unwrap();
-                e.set_bitrate(Bitrate::Bits(br as i32)).unwrap();
-                e.set_bandwidth(bw).unwrap();
-                e.set_vbr(true).unwrap();
-                e.set_complexity(complexity).unwrap();
+        let bench_libopus = |complexity: i32| -> Result<f64, opus::Error> {
+            drop(libopus_encoder(app, br, bw, Some(complexity))?);
+            Ok(time_per_frame(nframes, || {
+                let Ok(mut e) = libopus_encoder(app, br, bw, Some(complexity)) else {
+                    return;
+                };
                 for f in &frames {
-                    black_box(e.encode_vec_float(black_box(f), 1275).unwrap());
+                    let _ = black_box(e.encode_vec_float(black_box(f), 1275));
                 }
-            })
+            }))
         };
-        let (o0, l0) = (bench_ours(0), bench_libopus(0));
-        let (o10, l10) = (bench_ours(10), bench_libopus(10));
+        let (o0, l0) = (bench_ours(0)?, bench_libopus(0)?);
+        let (o10, l10) = (bench_ours(10)?, bench_libopus(10)?);
         println!(
             "{label:<14} {:>5.0}× / {:>5.0}× ({:.2}×)        {:>5.0}× / {:>5.0}× ({:.2}×)",
             xrt(o0),
@@ -173,4 +201,5 @@ fn main() {
             l10 / o10,
         );
     }
+    Ok(())
 }

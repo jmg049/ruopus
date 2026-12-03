@@ -19,7 +19,10 @@ impl Rng {
 }
 
 /// A small library of real packets to mutate, one per mode/bandwidth.
-fn seed_packets() -> Vec<(usize, Vec<u8>)> {
+/// Seed packets with the channel count each was coded for.
+type Seeds = Vec<(usize, Vec<u8>)>;
+
+fn seed_packets() -> Result<Seeds, Box<dyn std::error::Error>> {
     let mut out = Vec::new();
     for &(ch, bw, br, spf) in &[
         (1usize, Bandwidth::NarrowBand, 16_000u32, 960usize),
@@ -29,7 +32,7 @@ fn seed_packets() -> Vec<(usize, Vec<u8>)> {
         (2, Bandwidth::FullBand, 96_000, 960),
         (1, Bandwidth::FullBand, 64_000, 240),
     ] {
-        let mut enc = OpusEncoder::new(ch);
+        let mut enc = OpusEncoder::try_new(ch)?;
         enc.set_bandwidth(bw);
         enc.set_bitrate(Some(br));
         let pcm: Vec<f32> = (0..spf * ch)
@@ -39,14 +42,14 @@ fn seed_packets() -> Vec<(usize, Vec<u8>)> {
             out.push((ch, p));
         }
     }
-    out
+    Ok(out)
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::panic::set_hook(Box::new(|_| {}));
     let iters: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(500_000);
     let mut rng = Rng(0x1234_5678);
-    let seeds = seed_packets();
+    let seeds = seed_packets()?;
     let mut bad = 0u64;
 
     for it in 0..iters {
@@ -72,7 +75,7 @@ fn main() {
             (*ch, p)
         };
 
-        let mut dec = OpusDecoder::new(ch);
+        let mut dec = OpusDecoder::try_with_rate(48_000, ch)?;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dec.decode_packet(&pkt)));
         match r {
             Err(_) => {
@@ -103,4 +106,5 @@ fn main() {
     if bad > 0 {
         std::process::exit(1);
     }
+    Ok(())
 }

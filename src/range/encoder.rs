@@ -272,20 +272,23 @@ impl RangeEncoder {
     /// must be at least the current frame size and no larger than the
     /// original.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the data written so far would not fit in `new_size`, or if
-    /// `new_size` exceeds the original buffer length.
-    pub fn shrink(&mut self, new_size: usize) {
-        assert!(self.offs + self.end_offs <= new_size, "shrink below written data");
+    /// [`RangeEncoderError`] if the data written so far would not fit in
+    /// `new_size`, or if `new_size` exceeds the current buffer length. The
+    /// encoder is unchanged then.
+    pub fn try_shrink(&mut self, new_size: usize) -> Result<(), RangeEncoderError> {
         let old_len = self.buf.len();
-        assert!(new_size <= old_len, "shrink cannot grow the buffer");
+        if self.offs + self.end_offs > new_size || new_size > old_len {
+            return Err(RangeEncoderError);
+        }
         if new_size != old_len {
             for k in 0..self.end_offs {
                 self.buf[new_size - self.end_offs + k] = self.buf[old_len - self.end_offs + k];
             }
             self.buf.truncate(new_size);
         }
+        Ok(())
     }
 
     /// Terminates the stream and returns the finished frame

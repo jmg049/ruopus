@@ -79,6 +79,12 @@ def test_properties_roundtrip_and_clamp():
     assert enc.bandwidth == Bandwidth.WideBand
 
 
+@pytest.mark.parametrize("channels", [0, 3])
+def test_encode_ogg_opus_rejects_bad_channel_counts(channels):
+    with pytest.raises(ValueError):
+        encode_ogg_opus(np.zeros(960 * 6, dtype=np.float32), channels, 64000)
+
+
 def test_ogg_roundtrip_and_head():
     mono = _tone(48000, 1, freq=220.0).reshape(-1)
     ogg = encode_ogg_opus(mono, 1, 48000)

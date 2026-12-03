@@ -18,6 +18,14 @@
 //! full decode comparison: final-range equality per packet, then PCM quality
 //! scoring against the `.dec` references (the `opus_compare` criterion).
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    reason = "tests may panic on failure"
+)]
+
 use std::path::{Path, PathBuf};
 
 use ruopus::{Mode, Packet};
@@ -185,7 +193,7 @@ fn celt_only_vectors_final_range_is_bit_exact_and_pcm_matches() {
         let packets = parse_bit_file(&bits);
         let reference = std::fs::read(dir.join(format!("{name}.dec"))).expect("read .dec");
 
-        let mut decoder = CeltDecoder::new(2);
+        let mut decoder = CeltDecoder::try_with_rate(2, 48_000).unwrap();
         let mut pcm = Vec::new();
         for (pi, pkt) in packets.iter().enumerate() {
             let parsed = Packet::parse(&pkt.data).expect("valid");
@@ -198,7 +206,11 @@ fn celt_only_vectors_final_range_is_bit_exact_and_pcm_matches() {
             let mut final_range = 0u32;
             for frame in parsed.frames() {
                 let mut dec = RangeDecoder::new(frame);
-                pcm.extend(decoder.decode_frame(&mut dec, frame.len(), frame_size, channels, 0, end));
+                pcm.extend(
+                    decoder
+                        .try_decode_frame(&mut dec, frame.len(), frame_size, channels, 0, end)
+                        .unwrap(),
+                );
                 final_range = dec.range_size();
             }
             assert_eq!(
@@ -273,7 +285,7 @@ fn silk_only_vectors_final_range_is_bit_exact_and_pcm_matches() {
                 let mut dec = RangeDecoder::new(frame);
                 let n_calls = frame_ms.div_ceil(20).max(1);
                 for call in 0..n_calls {
-                    decoder.decode(&mut dec, &ctl, call == 0, &mut pcm);
+                    decoder.try_decode(&mut dec, &ctl, call == 0, &mut pcm).unwrap();
                 }
                 final_range = dec.range_size();
                 // A SILK-only frame with at least 17 bits to spare carries
@@ -284,8 +296,8 @@ fn silk_only_vectors_final_range_is_bit_exact_and_pcm_matches() {
                     let redundancy_bytes = frame.len() - ((dec.tell() as usize + 7) >> 3);
                     let tail = &frame[frame.len() - redundancy_bytes..];
                     let mut rdec = RangeDecoder::new(tail);
-                    let mut celt = ruopus::celt::decoder::CeltDecoder::new(2);
-                    let _ = celt.decode_frame(
+                    let mut celt = ruopus::celt::decoder::CeltDecoder::try_with_rate(2, 48_000).unwrap();
+                    let _ = celt.try_decode_frame(
                         &mut rdec,
                         redundancy_bytes,
                         240,
@@ -336,7 +348,7 @@ fn all_vectors_decode_through_the_opus_decoder() {
         let packets = parse_bit_file(&bits);
         let reference = std::fs::read(dir.join(format!("{name}.dec"))).expect("read .dec");
 
-        let mut decoder = OpusDecoder::new(2);
+        let mut decoder = OpusDecoder::try_with_rate(48_000, 2).unwrap();
         let mut pcm: Vec<i16> = Vec::new();
         for (pi, pkt) in packets.iter().enumerate() {
             pcm.extend(decoder.decode_packet_i16(&pkt.data).expect("valid packet"));
@@ -384,13 +396,13 @@ fn concealment_survives_simulated_loss() {
         let bits = std::fs::read(dir.join(format!("{name}.bit"))).expect("read .bit");
         let packets = parse_bit_file(&bits);
 
-        let mut decoder = OpusDecoder::new(2);
+        let mut decoder = OpusDecoder::try_with_rate(48_000, 2).unwrap();
         let mut total = 0usize;
         for (idx, pkt) in packets.iter().enumerate() {
             let pcm = if idx % 10 == 7 {
                 let parsed = Packet::parse(&pkt.data).expect("valid");
                 let dur = parsed.frames().len() * parsed.toc().frame_size().samples_per_channel_48k();
-                decoder.decode_lost(dur)
+                decoder.try_decode_lost(dur).expect("valid duration")
             } else {
                 decoder.decode_packet(&pkt.data).expect("valid")
             };
@@ -415,7 +427,7 @@ fn decodes_at_every_api_rate() {
     let packets = parse_bit_file(&bits);
 
     for fs in [8_000u32, 12_000, 16_000, 24_000, 48_000] {
-        let mut decoder = OpusDecoder::with_rate(fs, 2);
+        let mut decoder = OpusDecoder::try_with_rate(fs, 2).unwrap();
         let mut total = 0usize;
         for pkt in &packets {
             let pcm = decoder.decode_packet(&pkt.data).expect("valid");
@@ -608,7 +620,7 @@ fn official_quality_metric_passes_every_vector() {
             .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])))
             .collect();
 
-        let mut decoder = OpusDecoder::new(2);
+        let mut decoder = OpusDecoder::try_with_rate(48_000, 2).unwrap();
         let mut pcm: Vec<f32> = Vec::new();
         for pkt in parse_bit_file(&bits) {
             pcm.extend(
@@ -637,7 +649,7 @@ fn celt_encoder_round_trips_through_the_decoder() {
     use ruopus::celt::encoder::CeltEncoder;
 
     let mut enc = CeltEncoder::new();
-    let mut dec = OpusDecoder::new(1);
+    let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
     let mut input = Vec::new();
     let mut output = Vec::new();
     for f in 0..50 {
@@ -656,7 +668,7 @@ fn celt_encoder_round_trips_through_the_decoder() {
             })
             .collect();
         input.extend_from_slice(&pcm);
-        let payload = enc.encode_frame(&pcm, 159);
+        let payload = enc.try_encode_frame(&pcm, 159).unwrap();
         // TOC: config 31 (CELT-only fullband 20 ms), mono, code 0.
         let mut packet = vec![0xF8u8];
         packet.extend_from_slice(&payload);
@@ -691,8 +703,8 @@ fn celt_stereo_encoder_round_trips_through_the_decoder() {
     use ruopus::OpusDecoder;
     use ruopus::celt::encoder::CeltEncoder;
 
-    let mut enc = CeltEncoder::with_channels(2);
-    let mut dec = OpusDecoder::new(2);
+    let mut enc = CeltEncoder::try_with_channels(2).unwrap();
+    let mut dec = OpusDecoder::try_with_rate(48_000, 2).unwrap();
     let mut input = Vec::new();
     let mut output = Vec::new();
     for f in 0..50 {
@@ -717,7 +729,7 @@ fn celt_stereo_encoder_round_trips_through_the_decoder() {
             );
         }
         input.extend_from_slice(&pcm);
-        let payload = enc.encode_frame(&pcm, 159);
+        let payload = enc.try_encode_frame(&pcm, 159).unwrap();
         // TOC: config 31 (CELT-only fullband 20 ms), stereo, code 0.
         let mut packet = vec![0xFCu8];
         packet.extend_from_slice(&payload);

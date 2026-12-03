@@ -63,13 +63,14 @@ pub(crate) struct EncDownsampler {
 }
 
 impl EncDownsampler {
-    /// Builds the 48 kHz → `fs_out_khz` (∈ {8, 12, 16}) downsampler.
-    pub(crate) fn new(fs_out_khz: usize) -> Self {
-        let (coefs, decim) = match fs_out_khz {
-            16 => (&COEFS_1_3, 3),
-            12 => (&COEFS_1_4, 4),
-            8 => (&COEFS_1_6, 6),
-            _ => panic!("encoder internal rate must be 8/12/16 kHz, got {fs_out_khz}"),
+    /// Builds the 48 kHz → `fs_out_khz` downsampler. Returns `None` unless
+    /// `fs_out_khz` is 8, 12 or 16.
+    pub(crate) fn new(fs_out_khz: usize) -> Option<Self> {
+        let (coefs, decim, input_delay) = match fs_out_khz {
+            16 => (&COEFS_1_3, 3, INPUT_DELAY_48[2]),
+            12 => (&COEFS_1_4, 4, INPUT_DELAY_48[1]),
+            8 => (&COEFS_1_6, 6, INPUT_DELAY_48[0]),
+            _ => return None,
         };
         // Expand the 18 stored taps to the symmetric 36-tap window:
         // full[t] = c[t] for t < 18, full[t] = c[35 - t] for t ≥ 18.
@@ -78,12 +79,7 @@ impl EncDownsampler {
         for (t, fc) in full_coef.iter_mut().enumerate() {
             *fc = f32::from(if t < 18 { fir[t] } else { fir[ORD - 1 - t] });
         }
-        let input_delay = INPUT_DELAY_48[match fs_out_khz {
-            8 => 0,
-            12 => 1,
-            _ => 2,
-        }];
-        Self {
+        Some(Self {
             s_iir: [0.0; 2],
             s_fir: [0.0; ORD],
             delay_buf: [0.0; 48],
@@ -95,7 +91,7 @@ impl EncDownsampler {
             a1: f32::from(coefs[1]) / 16384.0,
             full_coef,
             in_scale: 32768.0,
-        }
+        })
     }
 
     /// Resamples `input` (48 kHz, `f32` in i16-sample units, length a multiple
@@ -192,8 +188,8 @@ mod tests {
                 })
                 .collect();
 
-            let mut fixed = Resampler::new_enc(48_000, (out_khz * 1000) as i32);
-            let mut flt = EncDownsampler::new(out_khz);
+            let mut fixed = Resampler::new_enc(48_000, (out_khz * 1000) as i32).unwrap();
+            let mut flt = EncDownsampler::new(out_khz).unwrap();
 
             let mut max_diff = 0i32;
             for f in 0..frames {

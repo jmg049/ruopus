@@ -3,6 +3,13 @@
 //! the `fuzz_decode`/`fuzz_encode` examples, plus the exact packets that once
 //! panicked (regression guards).
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    reason = "tests may panic on failure"
+)]
 #![cfg(feature = "std")]
 
 use ruopus::{Bandwidth, OpusDecoder, OpusEncoder};
@@ -24,7 +31,7 @@ fn malformed_hybrid_packets_do_not_panic() {
         ],
     ];
     for (i, pkt) in cases.iter().enumerate() {
-        let mut dec = OpusDecoder::new(1);
+        let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
         // Must not panic; output (if any) must be finite.
         if let Ok(out) = dec.decode_packet(pkt) {
             assert!(out.iter().all(|v| v.is_finite()), "case {i} produced non-finite output");
@@ -56,7 +63,7 @@ fn decoder_survives_random_and_mutated_packets() {
     ]
     .iter()
     .filter_map(|&(ch, bw, br)| {
-        let mut enc = OpusEncoder::new(ch);
+        let mut enc = OpusEncoder::try_new(ch).unwrap();
         enc.set_bandwidth(bw);
         enc.set_bitrate(Some(br));
         let pcm: Vec<f32> = (0..960 * ch).map(|i| 0.3 * (i as f32 / 13.0).sin()).collect();
@@ -79,7 +86,7 @@ fn decoder_survives_random_and_mutated_packets() {
             }
             (*ch, p)
         };
-        let mut dec = OpusDecoder::new(ch);
+        let mut dec = OpusDecoder::try_with_rate(48_000, ch).unwrap();
         if let Ok(out) = dec.decode_packet(&pkt) {
             assert!(out.iter().all(|v| v.is_finite()), "non-finite output at it={it}");
         }
@@ -101,7 +108,7 @@ fn encoder_survives_diverse_signals() {
     let mut rng = Rng(0x0BAD_F00D);
     for _ in 0..8_000u64 {
         let ch = 1 + (rng.n() % 2) as usize;
-        let mut enc = OpusEncoder::new(ch);
+        let mut enc = OpusEncoder::try_new(ch).unwrap();
         enc.set_bandwidth(BWS[(rng.n() % 5) as usize]);
         enc.set_bitrate(if rng.n() % 4 == 0 {
             None
@@ -110,7 +117,7 @@ fn encoder_survives_diverse_signals() {
         });
         // DTX is exercised separately (dtx_* unit tests); here frame sizes vary
         // per frame, which is incompatible with DTX's fixed-size concealment.
-        let mut dec = OpusDecoder::new(ch);
+        let mut dec = OpusDecoder::try_with_rate(48_000, ch).unwrap();
         for _ in 0..1 + rng.n() % 4 {
             let spf = SIZES[(rng.n() % 6) as usize];
             let amp = [0.0f32, 1e-4, 0.3, 1.0, 1.9][(rng.n() % 5) as usize];

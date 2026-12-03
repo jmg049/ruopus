@@ -6,9 +6,9 @@ use ruopus::celt::encoder::CeltEncoder;
 /// Runs one encoder/decoder round trip at the given frame size and writes
 /// an opus_demo-format bitstream dump. Returns the number of final-range
 /// mismatches.
-fn run(channels: usize, frame: usize, toc: u8, bit_path: &str) -> usize {
-    let mut enc = CeltEncoder::with_channels(channels);
-    let mut dec = OpusDecoder::new(channels);
+fn run(channels: usize, frame: usize, toc: u8, bit_path: &str) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut enc = CeltEncoder::try_with_channels(channels)?;
+    let mut dec = OpusDecoder::try_with_rate(48_000, channels)?;
     let mut bit = Vec::new();
     let mut in_pcm = Vec::new();
     let mut out_pcm = Vec::new();
@@ -42,11 +42,11 @@ fn run(channels: usize, frame: usize, toc: u8, bit_path: &str) -> usize {
         // Cycle the budget: small frames force band skipping and (stereo)
         // intensity clamping in the allocator's explicitly coded decisions.
         let nb_bytes = [159, 25, 47, 159, 80, 251][f % 6] * frame / 960 + 2;
-        let payload = enc.encode_frame(&pcm, nb_bytes);
+        let payload = enc.try_encode_frame(&pcm, nb_bytes)?;
         transients += usize::from(enc.last_transient());
         let mut packet = vec![toc];
         packet.extend_from_slice(&payload);
-        let out = dec.decode_packet(&packet).unwrap();
+        let out = dec.decode_packet(&packet)?;
         out_pcm.extend_from_slice(&out);
         if dec.final_range() != enc.final_range() {
             mismatches += 1;
@@ -62,7 +62,7 @@ fn run(channels: usize, frame: usize, toc: u8, bit_path: &str) -> usize {
         bit.extend_from_slice(&enc.final_range().to_be_bytes());
         bit.extend_from_slice(&packet);
     }
-    std::fs::write(bit_path, &bit).unwrap();
+    std::fs::write(bit_path, &bit)?;
     println!("[{channels}ch {frame}spf] range mismatches: {mismatches}/100 ({transients} transient frames)");
     // SNR vs input at the codec delay (one MDCT overlap, 120 samples),
     // skipping the first frames for warmup.
@@ -83,18 +83,21 @@ fn run(channels: usize, frame: usize, toc: u8, bit_path: &str) -> usize {
         dot / (sig.sqrt() * e_out.sqrt()).max(1e-30),
         (e_out / sig).sqrt()
     );
-    mismatches
+    Ok(mismatches)
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // TOC: CELT-only fullband configs 28..=31 (2.5/5/10/20 ms), code 0;
     // bit 2 set for stereo.
     let mut bad = 0;
-    bad += run(1, 960, 0xF8, "/tmp/ours.bit");
-    bad += run(2, 960, 0xFC, "/tmp/ours_stereo.bit");
-    bad += run(1, 480, 0xF0, "/tmp/ours_10ms.bit");
-    bad += run(1, 240, 0xE8, "/tmp/ours_5ms.bit");
-    bad += run(1, 120, 0xE0, "/tmp/ours_2_5ms.bit");
-    bad += run(2, 240, 0xEC, "/tmp/ours_5ms_st.bit");
-    assert_eq!(bad, 0, "encoder/decoder final-range mismatch");
+    bad += run(1, 960, 0xF8, "/tmp/ours.bit")?;
+    bad += run(2, 960, 0xFC, "/tmp/ours_stereo.bit")?;
+    bad += run(1, 480, 0xF0, "/tmp/ours_10ms.bit")?;
+    bad += run(1, 240, 0xE8, "/tmp/ours_5ms.bit")?;
+    bad += run(1, 120, 0xE0, "/tmp/ours_2_5ms.bit")?;
+    bad += run(2, 240, 0xEC, "/tmp/ours_5ms_st.bit")?;
+    if bad != 0 {
+        return Err(format!("{bad} encoder/decoder final-range mismatches").into());
+    }
+    Ok(())
 }

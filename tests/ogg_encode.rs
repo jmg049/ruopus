@@ -1,14 +1,22 @@
 //! Ogg Opus encoding: a file decodes back to exactly the input length, with
 //! granule positions counted from zero and the end trimmed (RFC 7845 §4).
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    reason = "tests may panic on failure"
+)]
+
 use std::io::Cursor;
 
 use ruopus::decode_ogg_opus;
-use ruopus::encode_ogg_opus;
 use ruopus::ogg::{
     OggOpusEncodeOptions, OggOpusReader, OggOpusStreamDecoder, OggOpusStreamEncoder, OggOpusStreamReader,
     OggStreamError, OpusTags,
 };
+use ruopus::try_encode_ogg_opus;
 
 /// A deterministic tone with a little noise, `channels` interleaved.
 fn signal(frames: usize, channels: usize) -> Vec<f32> {
@@ -79,7 +87,7 @@ fn encoded_file_decodes_to_exactly_the_input_length() {
         for channels in [1usize, 2] {
             for &frames in LENGTHS {
                 let pcm = signal(frames, channels);
-                let file = encode_ogg_opus(&pcm, channels, bitrate);
+                let file = try_encode_ogg_opus(&pcm, channels, bitrate).unwrap();
                 let (whole, _) = decode_ogg_opus(&file).expect("decode");
                 assert_eq!(
                     whole.len(),
@@ -111,7 +119,7 @@ fn granule_positions_count_from_zero_and_end_at_the_input_length() {
     for &bitrate in BITRATES {
         for &frames in &[960usize, 961, 144_123] {
             let pcm = signal(frames, 2);
-            let file = encode_ogg_opus(&pcm, 2, bitrate);
+            let file = try_encode_ogg_opus(&pcm, 2, bitrate).unwrap();
             let mut reader = OggOpusStreamReader::new(Cursor::new(&file)).expect("open");
             assert_eq!(reader.start_granule(), 0, "br={bitrate} frames={frames}");
             let pre_skip = u64::from(reader.head().pre_skip);
@@ -133,7 +141,7 @@ fn the_last_samples_survive() {
         for channels in [1usize, 2] {
             let frames = 960 * 25;
             let pcm = signal(frames, channels);
-            let file = encode_ogg_opus(&pcm, channels, bitrate);
+            let file = try_encode_ogg_opus(&pcm, channels, bitrate).unwrap();
             let (out, _) = decode_ogg_opus(&file).expect("decode");
             let tail = tail_correlation(&pcm, &out, channels, 960);
             let k = (frames - 4800) * channels;
@@ -151,7 +159,7 @@ fn stream_encoder_matches_encode_ogg_opus_for_any_chunk_size() {
     for channels in [1usize, 2] {
         for &frames in &[0usize, 959, 960, 24_000, 144_123] {
             let pcm = signal(frames, channels);
-            let whole = encode_ogg_opus(&pcm, channels, 64_000);
+            let whole = try_encode_ogg_opus(&pcm, channels, 64_000).unwrap();
             for chunk in [1usize, 7, 960, 1000, 50_000] {
                 let mut enc =
                     OggOpusStreamEncoder::new(Vec::new(), channels, &OggOpusEncodeOptions::default()).expect("new");

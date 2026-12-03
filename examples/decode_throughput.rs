@@ -10,25 +10,25 @@ use std::time::Instant;
 
 use ruopus::OpusDecoder;
 
-fn main() {
-    let path = std::env::args().nth(1).expect("usage: decode_throughput <file.bit>");
-    let data = std::fs::read(&path).expect("read bitstream file");
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::args().nth(1).ok_or("usage: decode_throughput <file.bit>")?;
+    let data = std::fs::read(&path)?;
 
     // opus_demo framing: 4-byte BE length, 4-byte BE final range, payload.
     let mut packets = Vec::new();
     let mut off = 0usize;
     while off + 8 <= data.len() {
-        let len = u32::from_be_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+        let len = u32::from_be_bytes(data[off..off + 4].try_into()?) as usize;
         off += 8;
-        packets.push(&data[off..off + len]);
+        packets.push(data.get(off..off + len).ok_or("truncated bitstream")?);
         off += len;
     }
 
-    let mut decoder = OpusDecoder::new(2);
+    let mut decoder = OpusDecoder::try_with_rate(48_000, 2)?;
     let mut samples = 0u64;
     let start = Instant::now();
     for pkt in &packets {
-        let pcm = decoder.decode_packet(pkt).expect("valid packet");
+        let pcm = decoder.decode_packet(pkt)?;
         samples += (pcm.len() / 2) as u64;
     }
     let elapsed = start.elapsed().as_secs_f64();
@@ -39,4 +39,5 @@ fn main() {
         packets.len(),
         audio_secs / elapsed
     );
+    Ok(())
 }

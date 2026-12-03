@@ -39,7 +39,8 @@ impl CeltEncoder {
         if channels != 1 && channels != 2 {
             return Err(PyValueError::new_err("channels must be 1 or 2"));
         }
-        let mut inner = crate::celt::encoder::CeltEncoder::with_channels(channels);
+        let mut inner = crate::celt::encoder::CeltEncoder::try_with_channels(channels)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         inner.set_complexity(complexity);
         inner.set_target_bitrate(bitrate);
         Ok(Self {
@@ -96,6 +97,12 @@ impl CeltEncoder {
     /// nb_bytes : int
     ///     Output budget in bytes.
     ///
+    /// Raises
+    /// ------
+    /// EncodeError
+    ///     If the frame size, ``nb_bytes`` (2 to 1275) or ``end`` (1 to 21)
+    ///     is out of range.
+    ///
     /// Returns
     /// -------
     /// bytes
@@ -108,7 +115,7 @@ impl CeltEncoder {
         nb_bytes: usize,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let pcm = borrow_interleaved_f32(&pcm, self.channels)?;
-        let payload = py.detach(|| self.inner.encode_frame(&pcm, nb_bytes));
+        let payload = py.detach(|| self.inner.try_encode_frame(&pcm, nb_bytes))?;
         Ok(PyBytes::new(py, &payload))
     }
 
@@ -123,6 +130,12 @@ impl CeltEncoder {
     /// end : int
     ///     Number of coded CELT bands.
     ///
+    /// Raises
+    /// ------
+    /// EncodeError
+    ///     If the frame size, ``nb_bytes`` (2 to 1275) or ``end`` (1 to 21)
+    ///     is out of range.
+    ///
     /// Returns
     /// -------
     /// bytes
@@ -136,7 +149,7 @@ impl CeltEncoder {
         end: usize,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let pcm = borrow_interleaved_f32(&pcm, self.channels)?;
-        let payload = py.detach(|| self.inner.encode_frame_bw(&pcm, nb_bytes, end));
+        let payload = py.detach(|| self.inner.try_encode_frame_bw(&pcm, nb_bytes, end))?;
         Ok(PyBytes::new(py, &payload))
     }
 
@@ -180,7 +193,8 @@ impl CeltDecoder {
             ));
         }
         Ok(Self {
-            inner: crate::celt::decoder::CeltDecoder::with_rate(channels, sample_rate),
+            inner: crate::celt::decoder::CeltDecoder::try_with_rate(channels, sample_rate)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
             channels,
             sample_rate,
         })
@@ -215,6 +229,12 @@ impl CeltDecoder {
     /// end : int
     ///     One past the last coded band.
     ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If ``frame_size`` is not 120, 240, 480 or 960, or unless
+    ///     ``start <= end <= 21``.
+    ///
     /// Returns
     /// -------
     /// numpy.ndarray
@@ -227,7 +247,10 @@ impl CeltDecoder {
         start: usize,
         end: usize,
     ) -> PyResult<Bound<'py, PyArray2<f32>>> {
-        let pcm = py.detach(|| self.inner.decode_lost(frame_size, start, end));
+        if start > end || end > crate::celt::modes::NB_EBANDS {
+            return Err(PyValueError::new_err("start and end must satisfy start <= end <= 21"));
+        }
+        let pcm = py.detach(|| self.inner.try_decode_lost(frame_size, start, end))?;
         interleaved_f32_to_numpy(py, pcm, self.channels)
     }
 

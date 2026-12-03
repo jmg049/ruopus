@@ -19,6 +19,7 @@ use super::pulses::decode_pulses;
 use super::resampler::Resampler;
 use super::stereo::{StereoDecState, stereo_decode_mid_only, stereo_decode_pred, stereo_ms_to_lr};
 use super::tables::{LBRR_FLAGS_2_ICDF, LBRR_FLAGS_3_ICDF};
+use crate::decoder::ConfigError;
 use crate::range::RangeDecoder;
 
 /// Maximum number of frames per packet.
@@ -43,7 +44,7 @@ pub struct DecControl {
     pub channels_api: usize,
     /// SILK internal rate in Hz (8000, 12000 or 16000).
     pub internal_sample_rate: i32,
-    /// Output rate in Hz.
+    /// Output rate in Hz (8000, 12000, 16000, 24000 or 48000).
     pub api_sample_rate: i32,
     /// Packet duration in ms (10, 20, 40 or 60).
     pub payload_size_ms: usize,
@@ -81,23 +82,37 @@ impl SilkDecoder {
     /// appending interleaved output at the API rate to `out`. `new_packet`
     /// must be true on the first call for each packet.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics on invalid control parameters (rates/channels/duration
-    /// outside what RFC 6716 allows) - the Opus layer validates these from
-    /// the TOC.
-    pub fn decode(&mut self, dec: &mut RangeDecoder, ctl: &DecControl, new_packet: bool, out: &mut Vec<i16>) {
-        self.decode_inner(dec, ctl, new_packet, false, out);
+    /// [`ConfigError::InvalidSilkDecControl`] if a field of `ctl` is out of
+    /// range (see [`DecControl`]), or if `ctl` asks for a second coded
+    /// channel in the middle of a packet. Nothing is decoded then, except in
+    /// the second case, where the frame's first channel may already have
+    /// been read from `dec`.
+    pub fn try_decode(
+        &mut self,
+        dec: &mut RangeDecoder,
+        ctl: &DecControl,
+        new_packet: bool,
+        out: &mut Vec<i16>,
+    ) -> Result<(), ConfigError> {
+        self.decode_inner(dec, ctl, new_packet, false, out)
     }
 
     /// Decodes the in-band FEC (LBRR) data of this packet for the frames
     /// that carry it, concealing the rest.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics on invalid control parameters.
-    pub fn decode_fec(&mut self, dec: &mut RangeDecoder, ctl: &DecControl, new_packet: bool, out: &mut Vec<i16>) {
-        self.decode_inner(dec, ctl, new_packet, true, out);
+    /// As for [`try_decode`](Self::try_decode).
+    pub fn try_decode_fec(
+        &mut self,
+        dec: &mut RangeDecoder,
+        ctl: &DecControl,
+        new_packet: bool,
+        out: &mut Vec<i16>,
+    ) -> Result<(), ConfigError> {
+        self.decode_inner(dec, ctl, new_packet, true, out)
     }
 
     fn decode_inner(
@@ -107,17 +122,8 @@ impl SilkDecoder {
         new_packet: bool,
         fec: bool,
         out: &mut Vec<i16>,
-    ) {
-        assert!(ctl.channels_internal == 1 || ctl.channels_internal == 2);
-        let fs_khz = (ctl.internal_sample_rate >> 10) + 1;
-        debug_assert!(fs_khz == 8 || fs_khz == 12 || fs_khz == 16);
-        let (n_frames_per_packet, nb_subfr) = match ctl.payload_size_ms {
-            10 => (1, 2),
-            20 => (1, 4),
-            40 => (2, 4),
-            60 => (3, 4),
-            _ => panic!("invalid SILK payload duration"),
-        };
+    ) -> Result<(), ConfigError> {
+        let (fs_khz, n_frames_per_packet, nb_subfr) = ctl.layout()?;
 
         if new_packet {
             for ch in self.channels.iter_mut().flatten() {
@@ -138,14 +144,7 @@ impl SilkDecoder {
                     .as_ref()
                     .is_none_or(|ch| ch.dec.fs_khz != fs_khz || ch.resampler_rate() != ctl.api_sample_rate);
                 if needs_new {
-                    self.channels[n] = Some(ChannelState {
-                        dec: SilkChannelDecoder::new(fs_khz, nb_subfr),
-                        resampler: Resampler::new(fs_khz * 1000, ctl.api_sample_rate),
-                        n_frames_decoded: 0,
-                        n_frames_per_packet,
-                        vad_flags: [false; MAX_FRAMES_PER_PACKET],
-                        lbrr_flags: [false; MAX_FRAMES_PER_PACKET],
-                    });
+                    self.channels[n] = Some(ChannelState::new(ctl, fs_khz, nb_subfr, n_frames_per_packet)?);
                 } else if let Some(ch) = self.channels[n].as_mut() {
                     // Same rates; the frame duration may still change.
                     ch.n_frames_per_packet = n_frames_per_packet;
@@ -169,16 +168,12 @@ impl SilkDecoder {
         self.n_channels_api = ctl.channels_api;
         self.n_channels_internal = ctl.channels_internal;
 
-        let frame_length;
-        {
-            let ch0 = self.channels[0].as_ref().expect("configured above");
-            frame_length = ch0.dec.frame_length;
-        }
+        let frame_length = channel(&mut self.channels, 0)?.dec.frame_length;
 
         // First call of the packet: VAD and LBRR flags, then skip LBRR.
         if first_frame {
             for n in 0..ctl.channels_internal {
-                let ch = self.channels[n].as_mut().expect("configured");
+                let ch = channel(&mut self.channels, n)?;
                 for i in 0..ch.n_frames_per_packet {
                     ch.vad_flags[i] = dec.decode_bit_logp(1);
                 }
@@ -205,16 +200,16 @@ impl SilkDecoder {
             // it in the per-frame loop instead.
             for i in 0..if fec { 0 } else { n_frames_per_packet } {
                 for n in 0..ctl.channels_internal {
-                    if !self.channels[n].as_ref().expect("configured").lbrr_flags[i] {
+                    if !channel(&mut self.channels, n)?.lbrr_flags[i] {
                         continue;
                     }
                     if ctl.channels_internal == 2 && n == 0 {
                         let _ = stereo_decode_pred(dec);
-                        if !self.channels[1].as_ref().expect("configured").lbrr_flags[i] {
+                        if !channel(&mut self.channels, 1)?.lbrr_flags[i] {
                             let _ = stereo_decode_mid_only(dec);
                         }
                     }
-                    let ch = self.channels[n].as_mut().expect("configured");
+                    let ch = channel(&mut self.channels, n)?;
                     let cond = if i > 0 && ch.lbrr_flags[i - 1] {
                         CondCoding::Conditionally
                     } else {
@@ -243,11 +238,11 @@ impl SilkDecoder {
         let mut ms_pred_q13 = [0i32; 2];
         let mut decode_only_middle = false;
         if ctl.channels_internal == 2 {
-            let frame_index = self.channels[0].as_ref().expect("configured").n_frames_decoded;
-            let coded = !fec || self.channels[0].as_ref().expect("configured").lbrr_flags[frame_index];
+            let frame_index = channel(&mut self.channels, 0)?.n_frames_decoded;
+            let coded = !fec || channel(&mut self.channels, 0)?.lbrr_flags[frame_index];
             if coded {
                 ms_pred_q13 = stereo_decode_pred(dec);
-                let side = self.channels[1].as_ref().expect("configured");
+                let side = channel(&mut self.channels, 1)?;
                 let side_coded = if fec {
                     side.lbrr_flags[frame_index]
                 } else {
@@ -266,18 +261,17 @@ impl SilkDecoder {
 
         // First side frame after mid-only: reset side prediction memory.
         if ctl.channels_internal == 2 && !decode_only_middle && self.prev_decode_only_middle {
-            let ch1 = self.channels[1].as_mut().expect("configured");
+            let ch1 = channel(&mut self.channels, 1)?;
             ch1.dec.reset_side_prediction();
         }
 
         // Decode each channel (frame_length + 2 with the stereo history).
         let mut mid = vec![0i16; frame_length + 2];
         let mut side = vec![0i16; frame_length + 2];
-        let frames_decoded0 = self.channels[0].as_ref().expect("configured").n_frames_decoded;
+        let frames_decoded0 = channel(&mut self.channels, 0)?.n_frames_decoded;
         let has_side = if fec {
             !self.prev_decode_only_middle
-                || (ctl.channels_internal == 2
-                    && self.channels[1].as_ref().expect("configured").lbrr_flags[frames_decoded0])
+                || (ctl.channels_internal == 2 && channel(&mut self.channels, 1)?.lbrr_flags[frames_decoded0])
         } else {
             !decode_only_middle
         };
@@ -286,7 +280,7 @@ impl SilkDecoder {
                 // Independent coding when no previous frame is available.
                 // Both channels effectively see the pre-loop frame count.
                 let frame_index = frames_decoded0 as i32;
-                let ch_lbrr = self.channels[n].as_ref().expect("configured").lbrr_flags;
+                let ch_lbrr = channel(&mut self.channels, n)?.lbrr_flags;
                 let cond = if frame_index <= 0 {
                     CondCoding::Independently
                 } else if fec {
@@ -302,7 +296,7 @@ impl SilkDecoder {
                     CondCoding::Conditionally
                 };
                 let buf = if n == 0 { &mut mid } else { &mut side };
-                let ch = self.channels[n].as_mut().expect("configured");
+                let ch = channel(&mut self.channels, n)?;
                 if fec && !ch.lbrr_flags[ch.n_frames_decoded] {
                     // No FEC for this frame: conceal it.
                     ch.dec.decode_frame_lost(&mut buf[2..]);
@@ -313,7 +307,7 @@ impl SilkDecoder {
             } else {
                 side[2..].fill(0);
             }
-            self.channels[n].as_mut().expect("configured").n_frames_decoded += 1;
+            channel(&mut self.channels, n)?.n_frames_decoded += 1;
         }
 
         if ctl.channels_api == 2 && ctl.channels_internal == 2 {
@@ -341,7 +335,7 @@ impl SilkDecoder {
         let mut resampled = vec![0i16; n_samples_out];
         for n in 0..ctl.channels_api.min(ctl.channels_internal) {
             let src = if n == 0 { &mid } else { &side };
-            let ch = self.channels[n].as_mut().expect("configured");
+            let ch = channel(&mut self.channels, n)?;
             ch.resampler.process(&mut resampled, &src[1..=frame_length]);
             if ctl.channels_api == 2 {
                 for (i, &s) in resampled.iter().enumerate() {
@@ -360,29 +354,33 @@ impl SilkDecoder {
         }
 
         self.prev_decode_only_middle = decode_only_middle;
+        Ok(())
     }
 }
 
 impl SilkDecoder {
     /// Conceals one frame per call, appending interleaved output at the API
-    /// rate to `out`. The decoder must have decoded at least one good
-    /// packet.
+    /// rate to `out`. Concealment continues from the last good packet; with
+    /// no packet decoded yet, a channel starts from a fresh state.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics on invalid control parameters or if no packet was decoded
-    /// yet.
-    pub fn decode_lost(&mut self, ctl: &DecControl, out: &mut Vec<i16>) {
-        let fs_khz = (ctl.internal_sample_rate >> 10) + 1;
+    /// [`ConfigError::InvalidSilkDecControl`] if a field of `ctl` is out of
+    /// range (see [`DecControl`]). Nothing is concealed then.
+    pub fn try_decode_lost(&mut self, ctl: &DecControl, out: &mut Vec<i16>) -> Result<(), ConfigError> {
+        let (fs_khz, n_frames_per_packet, nb_subfr) = ctl.layout()?;
         // A lost call reconfigures the frame duration exactly like a good
         // one (the payload size says how much to conceal).
-        let nb_subfr = if ctl.payload_size_ms == 10 { 2 } else { 4 };
-        for n in 0..ctl.channels_internal {
-            let ch = self.channels[n].as_mut().expect("a good packet first");
-            debug_assert_eq!(ch.dec.fs_khz, fs_khz);
-            ch.dec.set_frame_duration(nb_subfr);
+        for slot in self.channels.iter_mut().take(ctl.channels_internal) {
+            match slot {
+                Some(ch) => {
+                    debug_assert_eq!(ch.dec.fs_khz, fs_khz);
+                    ch.dec.set_frame_duration(nb_subfr);
+                },
+                None => *slot = Some(ChannelState::new(ctl, fs_khz, nb_subfr, n_frames_per_packet)?),
+            }
         }
-        let frame_length = self.channels[0].as_ref().expect("configured").dec.frame_length;
+        let frame_length = channel(&mut self.channels, 0)?.dec.frame_length;
 
         // Concealed frames reuse the previous stereo prediction.
         let ms_pred_q13 = [
@@ -396,12 +394,12 @@ impl SilkDecoder {
         for n in 0..ctl.channels_internal {
             if n == 0 || has_side {
                 let buf = if n == 0 { &mut mid } else { &mut side };
-                let ch = self.channels[n].as_mut().expect("configured");
+                let ch = channel(&mut self.channels, n)?;
                 ch.dec.decode_frame_lost(&mut buf[2..]);
             } else {
                 side[2..].fill(0);
             }
-            let ch = self.channels[n].as_mut().expect("configured");
+            let ch = channel(&mut self.channels, n)?;
             ch.n_frames_decoded += 1;
         }
 
@@ -425,7 +423,7 @@ impl SilkDecoder {
         let mut resampled = vec![0i16; n_samples_out];
         for n in 0..ctl.channels_api.min(ctl.channels_internal) {
             let src = if n == 0 { &mid } else { &side };
-            let ch = self.channels[n].as_mut().expect("configured");
+            let ch = channel(&mut self.channels, n)?;
             ch.resampler.process(&mut resampled, &src[1..=frame_length]);
             if ctl.channels_api == 2 {
                 for (i, &s) in resampled.iter().enumerate() {
@@ -448,10 +446,58 @@ impl SilkDecoder {
                 ch.dec.params.last_gain_index = 10;
             }
         }
+        Ok(())
+    }
+}
+
+/// The configured state of channel `n`. Every call configures channels
+/// `0..channels_internal` before it reads them, so this only fails when the
+/// controls ask for a second channel in the middle of a packet.
+fn channel(channels: &mut [Option<ChannelState>; 2], n: usize) -> Result<&mut ChannelState, ConfigError> {
+    channels
+        .get_mut(n)
+        .and_then(Option::as_mut)
+        .ok_or(ConfigError::InvalidSilkDecControl)
+}
+
+impl DecControl {
+    /// Checks the fields and returns the internal rate in kHz, the frames
+    /// per packet and the subframes per frame.
+    fn layout(&self) -> Result<(i32, usize, usize), ConfigError> {
+        let fs_khz = (self.internal_sample_rate >> 10) + 1;
+        let (n_frames_per_packet, nb_subfr) = match self.payload_size_ms {
+            10 => (1, 2),
+            20 => (1, 4),
+            40 => (2, 4),
+            60 => (3, 4),
+            _ => return Err(ConfigError::InvalidSilkDecControl),
+        };
+        let valid = matches!(self.channels_internal, 1 | 2)
+            && matches!(self.channels_api, 1 | 2)
+            && matches!(fs_khz, 8 | 12 | 16)
+            && matches!(self.api_sample_rate, 8000 | 12000 | 16000 | 24000 | 48000);
+        if valid {
+            Ok((fs_khz, n_frames_per_packet, nb_subfr))
+        } else {
+            Err(ConfigError::InvalidSilkDecControl)
+        }
     }
 }
 
 impl ChannelState {
+    /// A fresh channel at internal rate `fs_khz` with output at the API rate
+    /// of `ctl`.
+    fn new(ctl: &DecControl, fs_khz: i32, nb_subfr: usize, n_frames_per_packet: usize) -> Result<Self, ConfigError> {
+        Ok(ChannelState {
+            dec: SilkChannelDecoder::new(fs_khz, nb_subfr),
+            resampler: Resampler::new(fs_khz * 1000, ctl.api_sample_rate).ok_or(ConfigError::InvalidSilkDecControl)?,
+            n_frames_decoded: 0,
+            n_frames_per_packet,
+            vad_flags: [false; MAX_FRAMES_PER_PACKET],
+            lbrr_flags: [false; MAX_FRAMES_PER_PACKET],
+        })
+    }
+
     fn resampler_rate(&self) -> i32 {
         self.resampler.output_rate_hz()
     }

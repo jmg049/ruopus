@@ -1,6 +1,22 @@
 //! Range decoder (RFC 6716 §4.1).
 
+use core::fmt;
+
 use super::{CODE_BOT, SYM_BITS, SYM_MAX, WINDOW_SIZE, ilog};
+
+/// [`RangeDecoder::try_shrink_storage`] was asked for a length longer than
+/// the buffer, or was called after raw bits were read from the buffer's end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeDecoderError;
+
+impl fmt::Display for RangeDecoderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("range decoder cannot shrink its buffer: the length is too long or raw bits were already read")
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for RangeDecoderError {}
 
 /// The Opus range decoder.
 ///
@@ -279,13 +295,17 @@ impl<'a> RangeDecoder<'a> {
     /// Truncates the buffer to `new_len` bytes: an embedded redundant frame
     /// occupies the tail, and subsequent raw bits must not read into it.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if raw bits were already consumed past `new_len`.
-    pub fn shrink_storage(&mut self, new_len: usize) {
-        assert!(new_len <= self.buf.len());
-        assert!(self.end_offs == 0, "shrink before reading raw bits");
-        self.buf = &self.buf[..new_len];
+    /// [`RangeDecoderError`] if `new_len` is longer than the buffer, or if
+    /// raw bits were already read from its end. The decoder is unchanged
+    /// then.
+    pub fn try_shrink_storage(&mut self, new_len: usize) -> Result<(), RangeDecoderError> {
+        if self.end_offs != 0 {
+            return Err(RangeDecoderError);
+        }
+        self.buf = self.buf.get(..new_len).ok_or(RangeDecoderError)?;
+        Ok(())
     }
 
     /// The current range size.

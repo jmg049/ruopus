@@ -17,8 +17,10 @@
 
 use alloc::vec::Vec;
 
+use crate::ConfigError;
 use crate::celt::encoder::CeltEncoder;
 use crate::encoder_analysis::{FrameAnalysis, analyze_frame};
+use crate::ogg::{OggOpusEncodeOptions, OggOpusStreamEncoder, OggStreamError};
 use crate::packet::Bandwidth;
 use crate::range::RangeEncoder;
 
@@ -67,6 +69,10 @@ pub enum EncodeError {
     /// most 1275 - the Opus per-frame limit), or the coded packet could not
     /// be made to fit it.
     InvalidBudget,
+    /// The CELT band range does not end at a band from 1 to 21 (only the
+    /// low-level [`CeltEncoder`](crate::celt::encoder::CeltEncoder) takes a
+    /// band range).
+    InvalidBandRange,
 }
 
 impl core::fmt::Display for EncodeError {
@@ -74,6 +80,7 @@ impl core::fmt::Display for EncodeError {
         let msg = match self {
             EncodeError::InvalidFrameSize => "frame size must be 120/240/480/960 samples per channel at 48 kHz",
             EncodeError::InvalidBudget => "output budget must be between 3 and 1275 bytes",
+            EncodeError::InvalidBandRange => "CELT band range must end at a band from 1 to 21",
         };
         f.write_str(msg)
     }
@@ -133,15 +140,16 @@ fn compute_silk_rate_for_hybrid(rate: i32, swb: bool, channels: i32) -> i32 {
 /// hybrid packets; [`encode_auto`](Self::encode_auto) chooses the mode.
 ///
 /// ```
-/// use ruopus::{OpusEncoder, OpusDecoder};
-/// let mut enc = OpusEncoder::new(1);
-/// let mut dec = OpusDecoder::new(1);
+/// use ruopus::{OpusDecoder, OpusEncoder};
+/// let mut enc = OpusEncoder::try_new(1)?;
+/// let mut dec = OpusDecoder::try_with_rate(48_000, 1)?;
 /// let frame = vec![0.0f32; 960]; // 20 ms of mono silence
-/// let packet = enc.encode(&frame, 64).unwrap();
-/// let pcm = dec.decode_packet(&packet).unwrap();
+/// let packet = enc.encode(&frame, 64)?;
+/// let pcm = dec.decode_packet(&packet)?;
 /// assert_eq!(pcm.len(), 960);
 /// // The decoder finishes on the encoder's range state - bit exactness.
 /// assert_eq!(dec.final_range(), enc.final_range());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct OpusEncoder {
     celt: CeltEncoder,
@@ -223,14 +231,15 @@ pub struct OpusEncoder {
 impl OpusEncoder {
     /// Creates an encoder for `channels` (1 or 2) at 48 kHz, fullband.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics unless `channels` is 1 or 2.
-    #[must_use]
-    pub fn new(channels: usize) -> Self {
-        assert!(channels == 1 || channels == 2, "channels must be 1 or 2");
-        OpusEncoder {
-            celt: CeltEncoder::with_channels(channels),
+    /// [`ConfigError::InvalidChannels`] unless `channels` is 1 or 2.
+    pub fn try_new(channels: usize) -> Result<Self, ConfigError> {
+        if channels != 1 && channels != 2 {
+            return Err(ConfigError::InvalidChannels);
+        }
+        Ok(OpusEncoder {
+            celt: CeltEncoder::try_with_channels(channels).unwrap(),
             channels,
             bandwidth: Bandwidth::FullBand,
             silk: None,
@@ -252,7 +261,7 @@ impl OpusEncoder {
             mode_music_smooth: 0.5,
             use_inband_fec: false,
             packet_loss_perc: 0,
-        }
+        })
     }
 
     /// Resets the encoder to its freshly-created state (`OPUS_RESET_STATE`),
@@ -261,7 +270,7 @@ impl OpusEncoder {
     /// filter memory, the DTX activity run and the range oracle), so the next
     /// packet is coded as if it were the first.
     pub fn reset(&mut self) {
-        self.celt = CeltEncoder::with_channels(self.coded_channels());
+        self.celt = CeltEncoder::try_with_channels(self.coded_channels()).unwrap();
         self.celt.set_complexity(self.complexity);
         self.celt.set_target_bitrate(self.target_bitrate);
         self.silk = None;
@@ -305,13 +314,19 @@ impl OpusEncoder {
     /// rebuilds the CELT coder and drops the lazily-built SILK encoders, so the
     /// next packet is coded fresh for the new channel count.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `Some(n)` with `n` not 1 or 2.
-    pub fn set_force_channels(&mut self, force: Option<usize>) {
-        if let Some(n) = force {
-            assert!(n == 1 || n == 2, "force_channels must be 1 or 2");
+    /// [`ConfigError::InvalidChannels`] for `Some(n)` with `n` not 1 or 2.
+    /// The setting is unchanged then.
+    pub fn try_set_force_channels(&mut self, force: Option<usize>) -> Result<(), ConfigError> {
+        if matches!(force, Some(n) if n != 1 && n != 2) {
+            return Err(ConfigError::InvalidChannels);
         }
+        self.apply_force_channels(force);
+        Ok(())
+    }
+
+    fn apply_force_channels(&mut self, force: Option<usize>) {
         let before = self.coded_channels();
         self.force_channels = force;
         let after = self.coded_channels();
@@ -319,7 +334,7 @@ impl OpusEncoder {
             // The coded channel count changed: rebuild the CELT coder for it and
             // drop the SILK encoders (they are keyed off the coded channels and
             // built lazily on the next encode).
-            self.celt = CeltEncoder::with_channels(after);
+            self.celt = CeltEncoder::try_with_channels(after).unwrap();
             self.celt.set_complexity(self.complexity);
             self.celt.set_target_bitrate(self.target_bitrate);
             self.silk = None;
@@ -884,11 +899,11 @@ impl OpusEncoder {
             // the CELT coder in its fill (CBR) mode.
             let cbr_bytes = ((br as usize * n) / 384_000).clamp(2, max_bytes - 1);
             self.celt.set_target_bitrate(None);
-            let p = self.celt.encode_frame_bw(&pcm, cbr_bytes, end);
+            let p = self.celt.try_encode_frame_bw(&pcm, cbr_bytes, end);
             self.celt.set_target_bitrate(self.target_bitrate);
-            p
+            p?
         } else {
-            self.celt.encode_frame_bw(&pcm, max_bytes - 1, end)
+            self.celt.try_encode_frame_bw(&pcm, max_bytes - 1, end)?
         };
         self.last_final_range = self.celt.final_range();
         let mut packet = Vec::with_capacity(payload.len() + 1);
@@ -911,11 +926,6 @@ impl OpusEncoder {
     /// [`EncodeError::InvalidFrameSize`] if `pcm` is not a SILK frame size
     /// (per channel); [`EncodeError::InvalidBudget`] if the packet would
     /// exceed `max_bytes` (`3..=1275`).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal SILK encoder fails to produce a valid frame for
-    /// the given input (it does not for in-range PCM).
     pub fn encode_silk(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
         if self.channels == 0 || pcm.len() % self.channels != 0 {
             return Err(EncodeError::InvalidFrameSize);
@@ -949,24 +959,24 @@ impl OpusEncoder {
                 .silk
                 .as_ref()
                 .is_none_or(|(_, _, khz, nbs)| *khz != internal_khz || *nbs != nb_subfr);
-            if need_new {
-                self.silk = Some((
-                    crate::silk::encode::api::SilkEncoder::new(internal_khz, nb_subfr),
-                    crate::silk::encode::resample_in::EncDownsampler::new(internal_khz as usize),
+            let slot = match self.silk.take() {
+                Some(slot) if !need_new => slot,
+                _ => (
+                    crate::silk::encode::api::SilkEncoder::new_unchecked(internal_khz, nb_subfr),
+                    crate::silk::encode::resample_in::EncDownsampler::new(internal_khz as usize)
+                        .ok_or(EncodeError::InvalidFrameSize)?,
                     internal_khz,
                     nb_subfr,
-                ));
-            }
-            let (silk, resampler, _, _) = self.silk.as_mut().expect("configured");
+                ),
+            };
+            let (silk, resampler, _, _) = self.silk.insert(slot);
             silk.set_bitrate(bitrate.clamp(5000, 80_000));
             silk.set_complexity(self.complexity);
             silk.set_inband_fec(self.use_inband_fec);
             silk.set_packet_loss_perc(i32::from(self.packet_loss_perc));
             let internal = crate::silk::encode::resample_in::resample_48k(resampler, pcm);
             // Closed-loop rate control: fit the byte budget (less the TOC).
-            let p = silk
-                .encode_capped(&internal, max_bytes - 1)
-                .ok_or(EncodeError::InvalidBudget)?;
+            let p = silk.try_encode_capped(&internal, max_bytes - 1)?;
             self.last_final_range = silk.final_range();
             p
         } else {
@@ -975,16 +985,19 @@ impl OpusEncoder {
                 .silk_stereo
                 .as_ref()
                 .is_none_or(|(_, _, _, khz, nbs)| *khz != internal_khz || *nbs != nb_subfr);
-            if need_new {
-                self.silk_stereo = Some((
-                    crate::silk::encode::api::SilkStereoEncoder::new(internal_khz, nb_subfr),
-                    crate::silk::encode::resample_in::EncDownsampler::new(internal_khz as usize),
-                    crate::silk::encode::resample_in::EncDownsampler::new(internal_khz as usize),
+            let slot = match self.silk_stereo.take() {
+                Some(slot) if !need_new => slot,
+                _ => (
+                    crate::silk::encode::api::SilkStereoEncoder::new_unchecked(internal_khz, nb_subfr),
+                    crate::silk::encode::resample_in::EncDownsampler::new(internal_khz as usize)
+                        .ok_or(EncodeError::InvalidFrameSize)?,
+                    crate::silk::encode::resample_in::EncDownsampler::new(internal_khz as usize)
+                        .ok_or(EncodeError::InvalidFrameSize)?,
                     internal_khz,
                     nb_subfr,
-                ));
-            }
-            let (silk, rl, rr, _, _) = self.silk_stereo.as_mut().expect("configured");
+                ),
+            };
+            let (silk, rl, rr, _, _) = self.silk_stereo.insert(slot);
             silk.set_bitrate(bitrate.clamp(5000, 100_000));
             silk.set_complexity(self.complexity);
             silk.set_inband_fec(self.use_inband_fec);
@@ -993,7 +1006,7 @@ impl OpusEncoder {
             let rf: Vec<f32> = pcm.iter().skip(1).step_by(2).copied().collect();
             let li = crate::silk::encode::resample_in::resample_48k(rl, &lf);
             let ri = crate::silk::encode::resample_in::resample_48k(rr, &rf);
-            let p = silk.encode(&li, &ri);
+            let p = silk.try_encode(&li, &ri)?;
             self.last_final_range = silk.final_range();
             p
         };
@@ -1020,11 +1033,6 @@ impl OpusEncoder {
     /// [`EncodeError::InvalidFrameSize`] unless a 10/20 ms frame and the
     /// bandwidth is super-wideband or fullband; [`EncodeError::InvalidBudget`]
     /// if `max_bytes` is outside `3..=1275`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the coded packet does not fit the chosen byte budget (it does
-    /// not for in-range input).
     pub fn encode_hybrid(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
         if self.channels == 0 || pcm.len() % self.channels != 0 {
             return Err(EncodeError::InvalidFrameSize);
@@ -1050,7 +1058,8 @@ impl OpusEncoder {
         // use so the CELT high band always has room (`celt_floor`, scaled by
         // the number of high bands it codes).
         let target = self.target_bitrate.map_or(32_000, |b| b as i32);
-        let nb_bytes = ((target * frame_ms as i32 / 8000) as usize).clamp(20, max_bytes);
+        // A budget under 20 bytes wins over the 20-byte floor.
+        let nb_bytes = ((target * frame_ms as i32 / 8000) as usize).max(20).min(max_bytes);
         let swb = matches!(self.bandwidth, Bandwidth::SuperWideBand);
         let coded_ch = self.coded_channels();
         let silk_bps = compute_silk_rate_for_hybrid(target, swb, coded_ch as i32);
@@ -1069,42 +1078,44 @@ impl OpusEncoder {
                 .silk
                 .as_ref()
                 .is_none_or(|(_, _, khz, nbs)| *khz != 16 || *nbs != nb_subfr);
-            if need_new {
-                self.silk = Some((
-                    crate::silk::encode::api::SilkEncoder::new(16, nb_subfr),
-                    crate::silk::encode::resample_in::EncDownsampler::new(16),
+            let slot = match self.silk.take() {
+                Some(slot) if !need_new => slot,
+                _ => (
+                    crate::silk::encode::api::SilkEncoder::new_unchecked(16, nb_subfr),
+                    crate::silk::encode::resample_in::EncDownsampler::new(16).ok_or(EncodeError::InvalidFrameSize)?,
                     16,
                     nb_subfr,
-                ));
-            }
-            let (silk, resampler, _, _) = self.silk.as_mut().expect("configured");
+                ),
+            };
+            let (silk, resampler, _, _) = self.silk.insert(slot);
             silk.set_bitrate(silk_bps);
             silk.set_complexity(self.complexity);
             // Hybrid in-band FEC: the LBRR copy shares the SILK byte budget with
-            // the regular low band. `encode_into` measures the LBRR cost against
+            // the regular low band. `try_encode_into` measures the LBRR cost against
             // the `max_bits` cap and skips it for a frame that would crowd out
             // the regular frames (and thus the CELT high band).
             silk.set_inband_fec(self.use_inband_fec);
             silk.set_packet_loss_perc(i32::from(self.packet_loss_perc));
             let internal = crate::silk::encode::resample_in::resample_48k(resampler, pcm);
             // Hard bit cap so the SILK low band leaves the CELT high band room.
-            silk.encode_into(&mut enc, &internal, Some((silk_cap * 8) as i32));
+            silk.try_encode_into(&mut enc, &internal, Some((silk_cap * 8) as i32))?;
         } else {
             // Stereo SILK low band: deinterleave, resample each channel to WB.
             let need_new = self
                 .silk_stereo
                 .as_ref()
                 .is_none_or(|(_, _, _, khz, nbs)| *khz != 16 || *nbs != nb_subfr);
-            if need_new {
-                self.silk_stereo = Some((
-                    crate::silk::encode::api::SilkStereoEncoder::new(16, nb_subfr),
-                    crate::silk::encode::resample_in::EncDownsampler::new(16),
-                    crate::silk::encode::resample_in::EncDownsampler::new(16),
+            let slot = match self.silk_stereo.take() {
+                Some(slot) if !need_new => slot,
+                _ => (
+                    crate::silk::encode::api::SilkStereoEncoder::new_unchecked(16, nb_subfr),
+                    crate::silk::encode::resample_in::EncDownsampler::new(16).ok_or(EncodeError::InvalidFrameSize)?,
+                    crate::silk::encode::resample_in::EncDownsampler::new(16).ok_or(EncodeError::InvalidFrameSize)?,
                     16,
                     nb_subfr,
-                ));
-            }
-            let (silk, rl, rr, _, _) = self.silk_stereo.as_mut().expect("configured");
+                ),
+            };
+            let (silk, rl, rr, _, _) = self.silk_stereo.insert(slot);
             silk.set_bitrate(silk_bps);
             silk.set_complexity(self.complexity);
             // Hybrid stereo in-band FEC: the LBRR copy shares the SILK byte
@@ -1118,7 +1129,7 @@ impl OpusEncoder {
             let ri = crate::silk::encode::resample_in::resample_48k(rr, &rf);
             // Hard bit cap so the stereo SILK low band leaves the CELT high
             // band room (mid + side share the cumulative budget).
-            silk.encode_into(&mut enc, &li, &ri, Some((silk_cap * 8) as i32));
+            silk.try_encode_into(&mut enc, &li, &ri, Some((silk_cap * 8) as i32))?;
         }
 
         // Redundancy flag (no redundant CELT frame), coded when there is room.
@@ -1128,7 +1139,7 @@ impl OpusEncoder {
         }
 
         // CELT high band into the same coder.
-        self.celt.encode_hybrid_into(&mut enc, pcm, nb_bytes, celt_end);
+        self.celt.encode_hybrid_into(&mut enc, pcm, nb_bytes, celt_end)?;
         self.last_final_range = enc.range_size();
         // A loud frame whose SILK low band overruns its share can leave the
         // CELT high band no room within `nb_bytes`; surface that as a budget
@@ -1150,7 +1161,7 @@ impl OpusEncoder {
 /// stream, fullband and 20 ms per packet via [`OpusEncoder::encode_auto`].
 /// `channels` is 1 or 2; `bitrate` is the target in bits/s. This is the
 /// symmetric counterpart to [`decode_ogg_opus`](crate::decode_ogg_opus), and
-/// the whole-buffer form of [`OggOpusStreamEncoder`](crate::ogg::OggOpusStreamEncoder).
+/// the whole-buffer form of [`OggOpusStreamEncoder`].
 ///
 /// The file decodes back to exactly `pcm.len() / channels` frames, aligned
 /// with the input. `pre_skip` matches the delay of the mode fullband
@@ -1158,23 +1169,19 @@ impl OpusEncoder {
 /// 69 for hybrid (≤ 40 kb/s) - and the last page's granule position trims
 /// the silence that pads the final packet.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if `channels` is not 1 or 2, or `pcm.len()` is not a multiple of it.
-#[must_use]
-pub fn encode_ogg_opus(pcm: &[f32], channels: usize, bitrate: u32) -> Vec<u8> {
-    use crate::ogg::{OggOpusEncodeOptions, OggOpusStreamEncoder};
-
-    assert!(channels == 1 || channels == 2, "channels must be 1 or 2");
-    assert!(pcm.len() % channels == 0, "pcm length must be a whole number of frames");
-
+/// [`OggStreamError::InvalidInput`] when `channels` is not 1 or 2, or
+/// `pcm.len()` is not a multiple of it; [`OggStreamError::Encode`] when a
+/// frame cannot be coded.
+pub fn try_encode_ogg_opus(pcm: &[f32], channels: usize, bitrate: u32) -> Result<Vec<u8>, OggStreamError> {
     let options = OggOpusEncodeOptions {
         bitrate,
         ..OggOpusEncodeOptions::default()
     };
-    let mut enc = OggOpusStreamEncoder::new(Vec::new(), channels, &options).expect("writing to a Vec cannot fail");
-    enc.write(pcm).expect("encode_auto produces a packet for a 20 ms frame");
-    enc.finish().expect("encode_auto produces a packet for a 20 ms frame")
+    let mut enc = OggOpusStreamEncoder::new(Vec::new(), channels, &options)?;
+    enc.write(pcm)?;
+    enc.finish()
 }
 
 #[cfg(test)]
@@ -1193,12 +1200,12 @@ mod tests {
             .map(|i| 0.3 * (2.0 * core::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
             .collect();
 
-        let mut fresh = OpusEncoder::new(1);
+        let mut fresh = OpusEncoder::try_new(1).unwrap();
         fresh.set_bitrate(Some(64_000));
         let want = fresh.encode_auto(&frame, 1275).unwrap();
         let want_range = fresh.final_range();
 
-        let mut reused = OpusEncoder::new(1);
+        let mut reused = OpusEncoder::try_new(1).unwrap();
         reused.set_bitrate(Some(64_000));
         // Drive it through several different frames so it accumulates state...
         for k in 1..6 {
@@ -1228,7 +1235,7 @@ mod tests {
             })
             .collect();
 
-        let mut cbr = OpusEncoder::new(1);
+        let mut cbr = OpusEncoder::try_new(1).unwrap();
         cbr.set_bitrate(Some(64_000));
         cbr.set_vbr(false);
         assert!(!cbr.vbr());
@@ -1240,7 +1247,7 @@ mod tests {
         // 64000 bps * 960/48000 s / 8 = 160 payload bytes, + 1 TOC.
         assert_eq!(cbr_sizes[0], 64_000 * 960 / 384_000 + 1);
 
-        let mut vbr = OpusEncoder::new(1);
+        let mut vbr = OpusEncoder::try_new(1).unwrap();
         vbr.set_bitrate(Some(64_000));
         assert!(vbr.vbr());
         let vbr_sizes: Vec<usize> = frames.iter().map(|f| vbr.encode(f, 1275).unwrap().len()).collect();
@@ -1253,7 +1260,7 @@ mod tests {
     /// The new getters mirror the setters.
     #[test]
     fn config_getters_mirror_setters() {
-        let mut enc = OpusEncoder::new(2);
+        let mut enc = OpusEncoder::try_new(2).unwrap();
         enc.set_complexity(7);
         enc.set_bitrate(Some(48_000));
         enc.set_bandwidth(Bandwidth::WideBand);
@@ -1273,11 +1280,11 @@ mod tests {
     fn dtx_collapses_the_silence_bitrate() {
         // (use_dtx) -> (total silence bytes, DTX-packet count)
         let run = |use_dtx: bool| {
-            let mut enc = OpusEncoder::new(1);
+            let mut enc = OpusEncoder::try_new(1).unwrap();
             enc.set_bandwidth(Bandwidth::WideBand);
             enc.set_bitrate(Some(16_000));
             enc.set_dtx(use_dtx);
-            let mut dec = OpusDecoder::new(1);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
             let (mut silence_bytes, mut dtx_packets) = (0usize, 0usize);
             for f in 0..100 {
                 let active = f < 5;
@@ -1331,11 +1338,11 @@ mod tests {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             ((seed >> 9) as f32 / f32::from(u16::MAX) - 0.5) * amp
         };
-        let mut enc = OpusEncoder::new(1);
+        let mut enc = OpusEncoder::try_new(1).unwrap();
         enc.set_bandwidth(Bandwidth::WideBand);
         enc.set_bitrate(Some(16_000));
         enc.set_dtx(true);
-        let mut dec = OpusDecoder::new(1);
+        let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
 
         let mut dtx_packets = 0;
         for f in 0..80 {
@@ -1364,7 +1371,7 @@ mod tests {
         );
     }
 
-    /// `encode_ogg_opus` produces a valid Ogg Opus file that `decode_ogg_opus`
+    /// `try_encode_ogg_opus` produces a valid Ogg Opus file that `decode_ogg_opus`
     /// reads back: the header round-trips, the decoded length matches the input
     /// (within the pre-skip-trimmed tail), and the audio is strongly correlated
     /// with the input (delay-aligned by the 120-sample pre-skip).
@@ -1384,7 +1391,7 @@ mod tests {
                     }
                 }
 
-                let file = encode_ogg_opus(&pcm, channels, bitrate);
+                let file = try_encode_ogg_opus(&pcm, channels, bitrate).expect("encode");
                 let (out, head) = decode_ogg_opus(&file).expect("decode the encoded file");
                 assert_eq!(usize::from(head.channel_count), channels);
                 assert_eq!(head.pre_skip, want_pre_skip, "br={bitrate}");
@@ -1420,10 +1427,10 @@ mod tests {
     /// coding), rather than reproducing the offset.
     #[test]
     fn dc_reject_removes_a_constant_offset() {
-        let mut enc = OpusEncoder::new(1);
+        let mut enc = OpusEncoder::try_new(1).unwrap();
         enc.set_bandwidth(Bandwidth::WideBand);
         enc.set_bitrate(Some(20_000));
-        let mut dec = OpusDecoder::new(1);
+        let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
         let mut mean = 0.0f64;
         for _ in 0..12 {
             let pcm = alloc::vec![0.3f32; 960];
@@ -1477,10 +1484,10 @@ mod tests {
                 (240, Bandwidth::FullBand, 64_000),         // CELT 5 ms
             ] {
                 for (name, make) in &kinds {
-                    let mut enc = OpusEncoder::new(channels);
+                    let mut enc = OpusEncoder::try_new(channels).unwrap();
                     enc.set_bandwidth(bw);
                     enc.set_bitrate(Some(rate));
-                    let mut dec = OpusDecoder::new(channels);
+                    let mut dec = OpusDecoder::try_with_rate(48_000, channels).unwrap();
                     for f in 0..4 {
                         let mut pcm = Vec::with_capacity(spf * channels);
                         for i in 0..spf {
@@ -1516,14 +1523,14 @@ mod tests {
     #[test]
     fn fec_packets_still_round_trip_on_normal_decode() {
         for &spf in &[960usize, 1920, 2880] {
-            let mut enc = OpusEncoder::new(1);
+            let mut enc = OpusEncoder::try_new(1).unwrap();
             enc.set_bandwidth(Bandwidth::WideBand);
             enc.set_bitrate(Some(20_000));
             enc.set_inband_fec(true);
             enc.set_packet_loss_perc(30);
             assert!(enc.inband_fec());
             assert_eq!(enc.packet_loss_perc(), 30);
-            let mut dec = OpusDecoder::new(1);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
             for f in 0..4 {
                 let pcm: Vec<f32> = (0..spf)
                     .map(|i| {
@@ -1569,7 +1576,7 @@ mod tests {
         // FEC off vs on must produce different packets (LBRR adds bytes), and
         // FEC off must match a no-FEC encoder byte-for-byte.
         let encode_seq = |fec: bool| -> Vec<Vec<u8>> {
-            let mut enc = OpusEncoder::new(1);
+            let mut enc = OpusEncoder::try_new(1).unwrap();
             enc.set_bandwidth(Bandwidth::WideBand);
             enc.set_bitrate(Some(20_000));
             enc.set_inband_fec(fec);
@@ -1580,7 +1587,7 @@ mod tests {
         let off = encode_seq(false);
         let on = encode_seq(true);
         // FEC-off output is unchanged: identical to a default encoder.
-        let mut plain = OpusEncoder::new(1);
+        let mut plain = OpusEncoder::try_new(1).unwrap();
         plain.set_bandwidth(Bandwidth::WideBand);
         plain.set_bitrate(Some(20_000));
         for (f, off_p) in off.iter().enumerate() {
@@ -1595,7 +1602,7 @@ mod tests {
 
         // Decode the stream with packet 3 lost, recovering it from packet 4's
         // LBRR. Prime the decoder with packets 0..3 first.
-        let mut dec = OpusDecoder::new(1);
+        let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
         for p in on.iter().take(3) {
             dec.decode_packet(p).expect("decode");
         }
@@ -1635,7 +1642,7 @@ mod tests {
         // Control: without FEC, recovering the same lost packet falls back to
         // plain concealment. FEC recovery must be at least as good - and here,
         // meaningfully better - proving the LBRR data is doing real work.
-        let mut dec_off = OpusDecoder::new(1);
+        let mut dec_off = OpusDecoder::try_with_rate(48_000, 1).unwrap();
         for p in off.iter().take(3) {
             dec_off.decode_packet(p).expect("decode");
         }
@@ -1665,7 +1672,7 @@ mod tests {
                 .collect()
         };
         let encode_seq = |fec: bool| -> Vec<Vec<u8>> {
-            let mut enc = OpusEncoder::new(1);
+            let mut enc = OpusEncoder::try_new(1).unwrap();
             enc.set_bandwidth(Bandwidth::WideBand);
             enc.set_bitrate(Some(24_000));
             enc.set_inband_fec(fec);
@@ -1677,7 +1684,7 @@ mod tests {
         let off = encode_seq(false);
 
         let recover = |packets: &[Vec<u8>]| -> Vec<f32> {
-            let mut dec = OpusDecoder::new(1);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
             for p in packets.iter().take(3) {
                 dec.decode_packet(p).expect("decode");
             }
@@ -1722,12 +1729,12 @@ mod tests {
     #[test]
     fn stereo_fec_packets_still_round_trip_on_normal_decode() {
         for &spf in &[960usize, 1920] {
-            let mut enc = OpusEncoder::new(2);
+            let mut enc = OpusEncoder::try_new(2).unwrap();
             enc.set_bandwidth(Bandwidth::WideBand);
             enc.set_bitrate(Some(32_000));
             enc.set_inband_fec(true);
             assert!(enc.inband_fec());
-            let mut dec = OpusDecoder::new(2);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 2).unwrap();
             for f in 0..16 {
                 let mut pcm = Vec::with_capacity(spf * 2);
                 for i in 0..spf {
@@ -1777,7 +1784,7 @@ mod tests {
         };
 
         let encode_seq = |fec: bool| -> Vec<Vec<u8>> {
-            let mut enc = OpusEncoder::new(2);
+            let mut enc = OpusEncoder::try_new(2).unwrap();
             enc.set_bandwidth(Bandwidth::WideBand);
             enc.set_bitrate(Some(40_000));
             enc.set_inband_fec(fec);
@@ -1789,7 +1796,7 @@ mod tests {
         let on = encode_seq(true);
 
         // FEC-off output is unchanged: identical to a default stereo encoder.
-        let mut plain = OpusEncoder::new(2);
+        let mut plain = OpusEncoder::try_new(2).unwrap();
         plain.set_bandwidth(Bandwidth::WideBand);
         plain.set_bitrate(Some(40_000));
         for (f, off_p) in off.iter().enumerate() {
@@ -1803,7 +1810,7 @@ mod tests {
 
         // Recover packet 3 from packet 4's LBRR after priming with 0..3.
         let recover = |packets: &[Vec<u8>]| -> Vec<f32> {
-            let mut dec = OpusDecoder::new(2);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 2).unwrap();
             for p in packets.iter().take(3) {
                 dec.decode_packet(p).expect("decode");
             }
@@ -1854,11 +1861,11 @@ mod tests {
         for &chans in &[1usize, 2] {
             for &bw in &[Bandwidth::SuperWideBand, Bandwidth::FullBand] {
                 let spf = 960usize; // 20 ms
-                let mut enc = OpusEncoder::new(chans);
+                let mut enc = OpusEncoder::try_new(chans).unwrap();
                 enc.set_bandwidth(bw);
                 enc.set_bitrate(Some(32_000));
                 enc.set_inband_fec(true);
-                let mut dec = OpusDecoder::new(chans);
+                let mut dec = OpusDecoder::try_with_rate(48_000, chans).unwrap();
                 for f in 0..10 {
                     let mut pcm = Vec::with_capacity(spf * chans);
                     for i in 0..spf {
@@ -1904,7 +1911,7 @@ mod tests {
                 .collect()
         };
         let encode_seq = |fec: bool| -> Vec<Vec<u8>> {
-            let mut enc = OpusEncoder::new(1);
+            let mut enc = OpusEncoder::try_new(1).unwrap();
             enc.set_bandwidth(Bandwidth::FullBand);
             // A generous rate so the SILK low band has room for both the regular
             // frame and its LBRR copy alongside the CELT high band.
@@ -1922,7 +1929,7 @@ mod tests {
         let _ = &off;
 
         let recover = |packets: &[Vec<u8>]| -> Vec<f32> {
-            let mut dec = OpusDecoder::new(1);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
             for p in packets.iter().take(3) {
                 dec.decode_packet(p).expect("decode");
             }
@@ -1969,9 +1976,9 @@ mod tests {
             (Bandwidth::MediumBand, 960),
             (Bandwidth::NarrowBand, 960),
         ] {
-            let mut enc = OpusEncoder::new(1);
+            let mut enc = OpusEncoder::try_new(1).unwrap();
             enc.set_bandwidth(bw);
-            let mut dec = OpusDecoder::new(1);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
             // A couple of frames so cross-frame state engages.
             let mut last_corr = 0.0f64;
             for f in 0..3 {
@@ -2013,9 +2020,9 @@ mod tests {
     #[test]
     fn silk_stereo_packet_round_trips_through_the_opus_decoder() {
         let spf = 960usize; // 20 ms at 48 kHz, per channel
-        let mut enc = OpusEncoder::new(2);
+        let mut enc = OpusEncoder::try_new(2).unwrap();
         enc.set_bandwidth(Bandwidth::WideBand);
-        let mut dec = OpusDecoder::new(2);
+        let mut dec = OpusDecoder::try_with_rate(48_000, 2).unwrap();
         let mut saw_mismatch = false;
         let mut last_corr = 0.0f64;
         for f in 0..60 {
@@ -2068,10 +2075,10 @@ mod tests {
     fn hybrid_tight_budget_does_not_panic_on_overrun() {
         let mut seed = 0xC0FF_EE11u32;
         for &bw in &[Bandwidth::SuperWideBand, Bandwidth::FullBand] {
-            let mut enc = OpusEncoder::new(1);
+            let mut enc = OpusEncoder::try_new(1).unwrap();
             enc.set_bandwidth(bw);
             enc.set_bitrate(Some(8_000)); // forces a tiny hybrid byte budget
-            let mut dec = OpusDecoder::new(1);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
             for _ in 0..6 {
                 // Loud, broadband noise: large SILK low band, stresses the split.
                 let pcm: Vec<f32> = (0..960)
@@ -2096,10 +2103,10 @@ mod tests {
     #[test]
     fn encode_auto_hybrid_falls_back_to_celt_without_failing() {
         let mut seed = 0x5151_2323u32;
-        let mut enc = OpusEncoder::new(1);
+        let mut enc = OpusEncoder::try_new(1).unwrap();
         enc.set_bandwidth(Bandwidth::FullBand);
         enc.set_bitrate(Some(32_000)); // routes 20 ms FB to hybrid
-        let mut dec = OpusDecoder::new(1);
+        let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
         for f in 0..20 {
             // Alternate quiet tones with loud broadband bursts (overruns SILK).
             let loud = f % 4 == 3;
@@ -2136,10 +2143,10 @@ mod tests {
             (480, Bandwidth::WideBand, None, 'c'),              // 10 ms no rate → CELT
         ];
         for (spf, bw, br, want_mode) in cases {
-            let mut enc = OpusEncoder::new(1);
+            let mut enc = OpusEncoder::try_new(1).unwrap();
             enc.set_bandwidth(bw);
             enc.set_bitrate(br);
-            let mut dec = OpusDecoder::new(1);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
             let mut last_packet = None;
             for f in 0..4 {
                 let pcm: Vec<f32> = (0..spf)
@@ -2172,10 +2179,10 @@ mod tests {
     /// capped packet still decodes through `OpusDecoder` with matching range.
     #[test]
     fn silk_rate_control_respects_a_tight_budget() {
-        let mut enc = OpusEncoder::new(1);
+        let mut enc = OpusEncoder::try_new(1).unwrap();
         enc.set_bandwidth(Bandwidth::WideBand);
         enc.set_bitrate(Some(40_000)); // high target...
-        let mut dec = OpusDecoder::new(1);
+        let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
         for f in 0..8 {
             // A rich signal that codes large at 40 kbps.
             let pcm: Vec<f32> = (0..960)
@@ -2201,10 +2208,10 @@ mod tests {
     #[test]
     fn hybrid_packet_round_trips_through_the_opus_decoder() {
         for &bw in &[Bandwidth::SuperWideBand, Bandwidth::FullBand] {
-            let mut enc = OpusEncoder::new(1);
+            let mut enc = OpusEncoder::try_new(1).unwrap();
             enc.set_bandwidth(bw);
             enc.set_bitrate(Some(32_000));
-            let mut dec = OpusDecoder::new(1);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
             let mut last_corr = 0.0f64;
             for f in 0..6 {
                 let pcm: Vec<f32> = (0..960)
@@ -2247,10 +2254,10 @@ mod tests {
     #[test]
     fn stereo_hybrid_packet_round_trips_through_the_opus_decoder() {
         for &bw in &[Bandwidth::SuperWideBand, Bandwidth::FullBand] {
-            let mut enc = OpusEncoder::new(2);
+            let mut enc = OpusEncoder::try_new(2).unwrap();
             enc.set_bandwidth(bw);
             enc.set_bitrate(Some(48_000));
-            let mut dec = OpusDecoder::new(2);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 2).unwrap();
             for f in 0..6 {
                 let mut pcm = Vec::with_capacity(960 * 2);
                 for i in 0..960 {
@@ -2289,10 +2296,10 @@ mod tests {
     #[test]
     fn stereo_hybrid_stays_within_budget_on_busy_speech() {
         let mut seed = 0x1234_5678u32;
-        let mut enc = OpusEncoder::new(2);
+        let mut enc = OpusEncoder::try_new(2).unwrap();
         enc.set_bandwidth(Bandwidth::SuperWideBand);
         enc.set_bitrate(Some(24_000));
-        let mut dec = OpusDecoder::new(2);
+        let mut dec = OpusDecoder::try_with_rate(48_000, 2).unwrap();
         let total = 60;
         for f in 0..total {
             let env = 0.4 + 0.55 * (2.0 * core::f32::consts::PI * f as f32 / 7.0).sin().abs();
@@ -2321,8 +2328,8 @@ mod tests {
     #[test]
     fn round_trips_through_the_decoder_at_every_frame_size() {
         for &(spf, channels) in &[(120usize, 1usize), (240, 1), (480, 1), (960, 1), (960, 2), (240, 2)] {
-            let mut enc = OpusEncoder::new(channels);
-            let mut dec = OpusDecoder::new(channels);
+            let mut enc = OpusEncoder::try_new(channels).unwrap();
+            let mut dec = OpusDecoder::try_with_rate(48_000, channels).unwrap();
             for f in 0..30 {
                 let mut pcm = Vec::with_capacity(spf * channels);
                 for i in 0..spf {
@@ -2349,9 +2356,9 @@ mod tests {
         use crate::Bandwidth::{FullBand, NarrowBand, SuperWideBand, WideBand};
         for bw in [NarrowBand, WideBand, SuperWideBand, FullBand] {
             for channels in [1usize, 2] {
-                let mut enc = OpusEncoder::new(channels);
+                let mut enc = OpusEncoder::try_new(channels).unwrap();
                 enc.set_bandwidth(bw);
-                let mut dec = OpusDecoder::new(channels);
+                let mut dec = OpusDecoder::try_with_rate(48_000, channels).unwrap();
                 for f in 0..20 {
                     let mut pcm = Vec::with_capacity(960 * channels);
                     for i in 0..960 {
@@ -2377,9 +2384,9 @@ mod tests {
     #[test]
     fn vbr_round_trips_and_tracks_the_target_rate() {
         for &target in &[48_000u32, 96_000, 160_000] {
-            let mut enc = OpusEncoder::new(1);
+            let mut enc = OpusEncoder::try_new(1).unwrap();
             enc.set_bitrate(Some(target));
-            let mut dec = OpusDecoder::new(1);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
             let mut total = 0usize;
             let frames = 200;
             for f in 0..frames {
@@ -2413,7 +2420,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_inputs() {
-        let mut enc = OpusEncoder::new(1);
+        let mut enc = OpusEncoder::try_new(1).unwrap();
         assert_eq!(enc.encode(&[0.0; 100], 64), Err(EncodeError::InvalidFrameSize));
         assert_eq!(enc.encode(&[0.0; 960], 2), Err(EncodeError::InvalidBudget));
         assert_eq!(enc.encode(&[0.0; 960], 2000), Err(EncodeError::InvalidBudget));
@@ -2426,11 +2433,11 @@ mod tests {
     /// equals the `pre_skip` the Ogg writer emits for the CELT path.
     #[test]
     fn lookahead_matches_measured_impulse_delay() {
-        let mut enc = OpusEncoder::new(1);
+        let mut enc = OpusEncoder::try_new(1).unwrap();
         enc.set_bitrate(Some(96_000)); // CELT, fullband
         assert_eq!(enc.lookahead(), 120, "documented fullband CELT delay");
 
-        let mut dec = OpusDecoder::new(1);
+        let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
         let in_pos = 240usize; // impulse position within the first frame
         let mut out_all: Vec<f32> = Vec::new();
         for f in 0..6 {
@@ -2460,24 +2467,26 @@ mod tests {
     /// direction takes effect, and bad values are rejected.
     #[test]
     fn force_channels_getter_setter() {
-        let mut stereo = OpusEncoder::new(2);
+        let mut stereo = OpusEncoder::try_new(2).unwrap();
         assert_eq!(stereo.force_channels(), None);
-        stereo.set_force_channels(Some(1));
+        stereo.try_set_force_channels(Some(1)).unwrap();
         assert_eq!(stereo.force_channels(), Some(1));
-        stereo.set_force_channels(None);
+        stereo.try_set_force_channels(None).unwrap();
         assert_eq!(stereo.force_channels(), None);
 
         // Forcing stereo on a mono encoder is a no-op for the coded count.
-        let mut mono = OpusEncoder::new(1);
-        mono.set_force_channels(Some(2));
+        let mut mono = OpusEncoder::try_new(1).unwrap();
+        mono.try_set_force_channels(Some(2)).unwrap();
         assert_eq!(mono.force_channels(), Some(2));
         // It still only ever codes mono (verified by the round-trip test below).
     }
 
     #[test]
-    #[should_panic(expected = "force_channels must be 1 or 2")]
     fn force_channels_rejects_out_of_range() {
-        OpusEncoder::new(2).set_force_channels(Some(3));
+        assert_eq!(
+            OpusEncoder::try_new(2).unwrap().try_set_force_channels(Some(3)),
+            Err(ConfigError::InvalidChannels)
+        );
     }
 
     /// `OPUS_SET_FORCE_CHANNELS = 1` on a stereo encoder downmixes the stereo
@@ -2510,13 +2519,13 @@ mod tests {
         ];
 
         for (label, spf, bw, rate, encfn) in cases {
-            let mut enc = OpusEncoder::new(2);
+            let mut enc = OpusEncoder::try_new(2).unwrap();
             enc.set_bandwidth(bw);
             enc.set_bitrate(Some(rate));
-            enc.set_force_channels(Some(1));
+            enc.try_set_force_channels(Some(1)).unwrap();
             assert_eq!(enc.channels(), 2, "configured stays stereo");
 
-            let mut dec = OpusDecoder::new(1); // a MONO decoder
+            let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap(); // a MONO decoder
             for f in 0..6 {
                 let pcm = stereo_frame(spf, f);
                 let packet = encfn(&mut enc, &pcm, 1275).expect("forced-mono encode");
@@ -2539,17 +2548,17 @@ mod tests {
     #[test]
     fn force_channels_downmix_halves_a_panned_input() {
         let spf = 960usize;
-        let mut enc = OpusEncoder::new(2);
+        let mut enc = OpusEncoder::try_new(2).unwrap();
         enc.set_bandwidth(Bandwidth::WideBand);
         enc.set_bitrate(Some(32_000));
-        enc.set_force_channels(Some(1));
-        let mut dec = OpusDecoder::new(1);
+        enc.try_set_force_channels(Some(1)).unwrap();
+        let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
 
         // Reference: the same tone fed to a true mono encoder.
-        let mut ref_enc = OpusEncoder::new(1);
+        let mut ref_enc = OpusEncoder::try_new(1).unwrap();
         ref_enc.set_bandwidth(Bandwidth::WideBand);
         ref_enc.set_bitrate(Some(32_000));
-        let mut ref_dec = OpusDecoder::new(1);
+        let mut ref_dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
 
         let (mut downmix_rms, mut ref_rms) = (0.0f64, 0.0f64);
         for f in 0..8 {
@@ -2585,7 +2594,7 @@ mod tests {
     /// with the matching range.
     #[test]
     fn force_channels_toggle_keeps_the_oracle() {
-        let mut enc = OpusEncoder::new(2);
+        let mut enc = OpusEncoder::try_new(2).unwrap();
         enc.set_bandwidth(Bandwidth::FullBand);
         enc.set_bitrate(Some(96_000));
         let stereo_frame = |f: usize| -> Vec<f32> {
@@ -2599,8 +2608,8 @@ mod tests {
         };
 
         // Forced mono for a couple of frames (mono decoder).
-        enc.set_force_channels(Some(1));
-        let mut mdec = OpusDecoder::new(1);
+        enc.try_set_force_channels(Some(1)).unwrap();
+        let mut mdec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
         for f in 0..3 {
             let p = enc.encode(&stereo_frame(f), 1275).unwrap();
             assert_eq!(p[0] & 0b100, 0);
@@ -2609,8 +2618,8 @@ mod tests {
         }
 
         // Switch back to stereo coding; a fresh stereo decoder tracks it.
-        enc.set_force_channels(None);
-        let mut sdec = OpusDecoder::new(2);
+        enc.try_set_force_channels(None).unwrap();
+        let mut sdec = OpusDecoder::try_with_rate(48_000, 2).unwrap();
         for f in 3..6 {
             let p = enc.encode(&stereo_frame(f), 1275).unwrap();
             assert_eq!(p[0] & 0b100, 0b100, "stereo bit set after switch back");
@@ -2638,12 +2647,12 @@ mod tests {
     /// `OpusDecoder` with the matching final range.
     #[test]
     fn analysis_routes_speech_to_silk_family() {
-        let mut enc = OpusEncoder::new(1);
+        let mut enc = OpusEncoder::try_new(1).unwrap();
         enc.set_application(Application::Voip);
         enc.set_bitrate(Some(20_000));
         // Automatic bandwidth (no set_bandwidth call): the analysis picks it.
         assert!(!enc.bandwidth_forced());
-        let mut dec = OpusDecoder::new(1);
+        let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
         let mut silk_family = 0;
         for f in 0..12 {
             let pcm: Vec<f32> = (0..960)
@@ -2678,10 +2687,10 @@ mod tests {
     #[test]
     fn analysis_routes_music_to_celt() {
         let mut seed = 0x9E37_79B9u32;
-        let mut enc = OpusEncoder::new(1);
+        let mut enc = OpusEncoder::try_new(1).unwrap();
         enc.set_signal(Signal::Music);
         enc.set_bitrate(Some(24_000)); // a rate the backbone would give SILK
-        let mut dec = OpusDecoder::new(1);
+        let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
         let mut celt = 0;
         for f in 0..12 {
             let pcm: Vec<f32> = (0..960)
@@ -2719,12 +2728,12 @@ mod tests {
             (960, Bandwidth::SuperWideBand, Some(32_000)),    // would be hybrid
             (960, Bandwidth::FullBand, Some(64_000)),         // CELT anyway
         ] {
-            let mut enc = OpusEncoder::new(1);
+            let mut enc = OpusEncoder::try_new(1).unwrap();
             enc.set_application(Application::RestrictedLowDelay);
             enc.set_signal(Signal::Voice); // even with a Voice hint
             enc.set_bandwidth(bw);
             enc.set_bitrate(br);
-            let mut dec = OpusDecoder::new(1);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
             for f in 0..4 {
                 let pcm: Vec<f32> = (0..spf)
                     .map(|i| {
@@ -2759,12 +2768,12 @@ mod tests {
         // bandwidth (from the TOC) never exceeds the cap.
         let bw_of = |packet: &[u8]| -> Bandwidth { crate::packet::Toc::new(packet[0]).bandwidth() };
         for &cap in &[Bandwidth::NarrowBand, Bandwidth::WideBand, Bandwidth::SuperWideBand] {
-            let mut enc = OpusEncoder::new(1);
+            let mut enc = OpusEncoder::try_new(1).unwrap();
             enc.set_auto_bandwidth(); // explicit: automatic selection
             enc.set_max_bandwidth(cap);
             enc.set_bitrate(Some(48_000));
             assert_eq!(enc.max_bandwidth(), cap);
-            let mut dec = OpusDecoder::new(1);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
             for f in 0..6 {
                 // A fullband signal: energy up to 18 kHz. The detected
                 // bandwidth would be FB, but the cap must win.
@@ -2794,7 +2803,7 @@ mod tests {
     /// The new controls' getters mirror their setters.
     #[test]
     fn signal_application_bandwidth_controls_round_trip() {
-        let mut enc = OpusEncoder::new(1);
+        let mut enc = OpusEncoder::try_new(1).unwrap();
         assert_eq!(enc.signal(), Signal::Auto);
         assert_eq!(enc.application(), Application::Audio);
         assert!(!enc.bandwidth_forced());
@@ -2818,10 +2827,10 @@ mod tests {
     #[test]
     fn auto_mixed_stream_every_packet_round_trips() {
         let mut seed = 0x1357_2468u32;
-        let mut enc = OpusEncoder::new(1);
+        let mut enc = OpusEncoder::try_new(1).unwrap();
         enc.set_auto_bandwidth();
         enc.set_bitrate(Some(32_000));
-        let mut dec = OpusDecoder::new(1);
+        let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
         for f in 0..60 {
             let speechy = (f / 10) % 2 == 0;
             let pcm: Vec<f32> = (0..960)
@@ -2865,11 +2874,11 @@ mod tests {
     #[test]
     fn packet_loss_perc_zero_is_byte_identical() {
         let spf = 960usize; // 20 ms WB mono, voiced (exercises LTP scaling)
-        let mut plain = OpusEncoder::new(1);
+        let mut plain = OpusEncoder::try_new(1).unwrap();
         plain.set_bandwidth(Bandwidth::WideBand);
         plain.set_bitrate(Some(20_000));
 
-        let mut zero = OpusEncoder::new(1);
+        let mut zero = OpusEncoder::try_new(1).unwrap();
         zero.set_bandwidth(Bandwidth::WideBand);
         zero.set_bitrate(Some(20_000));
         zero.set_packet_loss_perc(0);
@@ -2891,17 +2900,17 @@ mod tests {
     #[test]
     fn packet_loss_perc_raises_ltp_scaling_and_round_trips() {
         let spf = 960usize;
-        let mut zero = OpusEncoder::new(1);
+        let mut zero = OpusEncoder::try_new(1).unwrap();
         zero.set_bandwidth(Bandwidth::WideBand);
         zero.set_bitrate(Some(20_000));
 
-        let mut lossy = OpusEncoder::new(1);
+        let mut lossy = OpusEncoder::try_new(1).unwrap();
         lossy.set_bandwidth(Bandwidth::WideBand);
         lossy.set_bitrate(Some(20_000));
         lossy.set_packet_loss_perc(50);
         assert_eq!(lossy.packet_loss_perc(), 50);
 
-        let mut dec = OpusDecoder::new(1);
+        let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
         let mut any_different = false;
         for f in 0..8 {
             let pcm = voiced_silk_frame(f, spf);
@@ -2944,7 +2953,7 @@ mod tests {
                 .collect()
         };
         let encode_seq = |fec: bool, perc: u8| -> (Vec<Vec<u8>>, Vec<u32>) {
-            let mut enc = OpusEncoder::new(1);
+            let mut enc = OpusEncoder::try_new(1).unwrap();
             enc.set_bandwidth(Bandwidth::WideBand);
             enc.set_bitrate(Some(20_000));
             enc.set_inband_fec(fec);
@@ -2953,7 +2962,7 @@ mod tests {
                 .map(|f| enc.encode_silk(&make(f), 1275).expect("encode"))
                 .collect();
             // Re-encode to collect the per-packet final ranges for the oracle.
-            let mut e2 = OpusEncoder::new(1);
+            let mut e2 = OpusEncoder::try_new(1).unwrap();
             e2.set_bandwidth(Bandwidth::WideBand);
             e2.set_bitrate(Some(20_000));
             e2.set_inband_fec(fec);
@@ -2970,7 +2979,7 @@ mod tests {
         let (off, _) = encode_seq(false, 80);
 
         // Every FEC packet decodes normally with a matching oracle.
-        let mut dec_norm = OpusDecoder::new(1);
+        let mut dec_norm = OpusDecoder::try_with_rate(48_000, 1).unwrap();
         for (f, p) in on.iter().enumerate() {
             let out = dec_norm.decode_packet(p).expect("normal decode");
             assert_eq!(out.len(), spf);
@@ -2982,7 +2991,7 @@ mod tests {
         }
 
         let recover = |packets: &[Vec<u8>]| -> Vec<f32> {
-            let mut dec = OpusDecoder::new(1);
+            let mut dec = OpusDecoder::try_with_rate(48_000, 1).unwrap();
             for p in packets.iter().take(3) {
                 dec.decode_packet(p).expect("decode");
             }

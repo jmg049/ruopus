@@ -24,6 +24,8 @@ use super::pitch::{COMBFILTER_MAXPERIOD, COMBFILTER_MINPERIOD, pitch_downsample,
 use super::rate::{AllocEc, BITRES, compute_allocation, init_caps};
 use super::tables::WINDOW120;
 use super::vq::Spread;
+use crate::decoder::ConfigError;
+use crate::encoder::EncodeError;
 use crate::range::RangeEncoder;
 
 /// Samples per shortest MDCT block.
@@ -119,17 +121,24 @@ impl CeltEncoder {
     /// Creates a mono 48 kHz encoder.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_channels(1)
+        Self::with_stereo(false)
     }
 
     /// Creates a 48 kHz encoder with 1 or 2 channels.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics unless `channels` is 1 or 2.
-    #[must_use]
-    pub fn with_channels(channels: usize) -> Self {
-        assert!(channels == 1 || channels == 2, "channels must be 1 or 2");
+    /// [`ConfigError::InvalidChannels`] unless `channels` is 1 or 2.
+    pub fn try_with_channels(channels: usize) -> Result<Self, ConfigError> {
+        if channels != 1 && channels != 2 {
+            return Err(ConfigError::InvalidChannels);
+        }
+        Ok(Self::with_stereo(channels == 2))
+    }
+
+    /// A 48 kHz encoder, stereo or mono.
+    pub(crate) fn with_stereo(stereo: bool) -> Self {
+        let channels = 1 + usize::from(stereo);
         CeltEncoder {
             channels,
             preemph_mem: [0.0; 2],
@@ -167,11 +176,11 @@ impl CeltEncoder {
     /// Encodes one fullband frame of `pcm` (interleaved f32 in `[-1, 1]`;
     /// 120, 240, 480 or 960 samples per channel at 48 kHz) into `nb_bytes`.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics on invalid frame sizes or byte budgets outside 2..=1275.
-    pub fn encode_frame(&mut self, pcm: &[f32], nb_bytes: usize) -> Vec<u8> {
-        self.encode_frame_bw(pcm, nb_bytes, NB_EBANDS)
+    /// As for [`try_encode_frame_bw`](Self::try_encode_frame_bw).
+    pub fn try_encode_frame(&mut self, pcm: &[f32], nb_bytes: usize) -> Result<Vec<u8>, EncodeError> {
+        self.try_encode_frame_bw(pcm, nb_bytes, NB_EBANDS)
     }
 
     /// Encodes one frame coding bands `0..end` (`end` selects the CELT
@@ -179,24 +188,61 @@ impl CeltEncoder {
     /// 21 = fullband). The bands above `end` are left for the decoder to
     /// fill with folded noise.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics on invalid frame sizes, byte budgets outside 2..=1275, or
-    /// `end` outside 1..=21.
-    pub fn encode_frame_bw(&mut self, pcm: &[f32], nb_bytes: usize, end: usize) -> Vec<u8> {
+    /// - [`EncodeError::InvalidFrameSize`] if `pcm` is not 120, 240, 480 or 960 samples per channel (counted at 48
+    ///   kHz).
+    /// - [`EncodeError::InvalidBudget`] if `nb_bytes` is outside 2..=1275.
+    /// - [`EncodeError::InvalidBandRange`] if `end` is outside 1..=21.
+    ///
+    /// With a bad argument nothing is encoded and the encoder is unchanged.
+    /// [`EncodeError::InvalidBudget`] can also come after encoding, if the
+    /// range coder overflows the frame, which the bit allocation prevents.
+    pub fn try_encode_frame_bw(&mut self, pcm: &[f32], nb_bytes: usize, end: usize) -> Result<Vec<u8>, EncodeError> {
+        let lm = self.check_frame(pcm, end, nb_bytes)?;
         let mut enc = RangeEncoder::new(nb_bytes);
         let vbr = self.target_bitrate.is_some();
-        self.encode_core(&mut enc, pcm, 0, end, nb_bytes, vbr);
+        self.encode_core(&mut enc, pcm, lm, 0, end, nb_bytes, vbr)?;
         self.final_range = enc.range_size();
-        enc.finalize().expect("budget enforced by construction")
+        enc.finalize().map_err(|_| EncodeError::InvalidBudget)
     }
 
     /// Encodes the high band (bands `17..end`) of a hybrid packet into the
     /// shared range coder `enc`, which SILK has already written to. Does not
     /// finalise. `nb_bytes` is the whole packet's byte budget; the allocation
     /// derives CELT's share from the bits SILK already spent.
-    pub(crate) fn encode_hybrid_into(&mut self, enc: &mut RangeEncoder, pcm: &[f32], nb_bytes: usize, end: usize) {
-        self.encode_core(enc, pcm, 17, end, nb_bytes, false);
+    ///
+    /// # Errors
+    ///
+    /// As for [`try_encode_frame_bw`](Self::try_encode_frame_bw).
+    pub(crate) fn encode_hybrid_into(
+        &mut self,
+        enc: &mut RangeEncoder,
+        pcm: &[f32],
+        nb_bytes: usize,
+        end: usize,
+    ) -> Result<(), EncodeError> {
+        let lm = self.check_frame(pcm, end, nb_bytes)?;
+        self.encode_core(enc, pcm, lm, 17, end, nb_bytes, false)
+    }
+
+    /// Checks the arguments of one frame and returns its `lm` (the log2 of
+    /// the number of 2.5 ms blocks).
+    fn check_frame(&self, pcm: &[f32], end: usize, nb_bytes: usize) -> Result<usize, EncodeError> {
+        let channels = self.channels;
+        if pcm.len() % channels != 0 {
+            return Err(EncodeError::InvalidFrameSize);
+        }
+        if !(1..=NB_EBANDS).contains(&end) {
+            return Err(EncodeError::InvalidBandRange);
+        }
+        if !(2..=1275).contains(&nb_bytes) {
+            return Err(EncodeError::InvalidBudget);
+        }
+        let n = pcm.len() / channels;
+        (0..=3)
+            .find(|&lm| SHORT_MDCT_SIZE << lm == n)
+            .ok_or(EncodeError::InvalidFrameSize)
     }
 
     /// Encodes CELT bands `start..end` into the (possibly shared) range coder
@@ -206,25 +252,21 @@ impl CeltEncoder {
     /// silence flag - coded only at `tell()==1` - and the post-filter are
     /// skipped, and VBR shrinking is disabled). `nb_bytes` is the whole
     /// packet's byte budget; the allocation derives CELT's share from the
-    /// bits already spent.
+    /// bits already spent. The arguments have passed
+    /// [`check_frame`](Self::check_frame), which gave `lm`.
     #[allow(clippy::too_many_arguments, reason = "shared CELT-only/hybrid core")]
     fn encode_core(
         &mut self,
         enc: &mut RangeEncoder,
         pcm: &[f32],
+        lm: usize,
         start: usize,
         end: usize,
         nb_bytes: usize,
         vbr: bool,
-    ) {
+    ) -> Result<(), EncodeError> {
         let channels = self.channels;
-        assert!(pcm.len() % channels == 0, "interleaved frame length");
-        assert!((1..=NB_EBANDS).contains(&end), "end must be 1..=21");
         let n = pcm.len() / channels;
-        let lm = (0..=3)
-            .find(|&lm| SHORT_MDCT_SIZE << lm == n)
-            .expect("frame size must be 120/240/480/960 per channel");
-        assert!((2..=1275).contains(&nb_bytes));
         let m = 1usize << lm;
 
         let total_bits = (nb_bytes * 8) as u32;
@@ -575,9 +617,12 @@ impl CeltEncoder {
             let tell = i64::from(enc.tell_frac());
             target += tell;
             let min_allowed = ((tell + total_boost + ((1 << (BITRES + 3)) - 1)) >> (BITRES + 3)) + 2;
-            let nb_avail = ((target + (1 << (BITRES + 2))) >> (BITRES + 3)).clamp(min_allowed, nb_bytes as i64);
+            // `min_allowed` can exceed a very small budget; the budget wins.
+            let nb_avail = ((target + (1 << (BITRES + 2))) >> (BITRES + 3))
+                .max(min_allowed)
+                .min(nb_bytes as i64);
             nb_bytes = nb_avail as usize;
-            enc.shrink(nb_bytes);
+            enc.try_shrink(nb_bytes).map_err(|_| EncodeError::InvalidBudget)?;
         }
 
         // The implicit allocation (shared with the decoder).
@@ -668,6 +713,7 @@ impl CeltEncoder {
         // Return the scratch buffers for the next frame to reuse.
         self.scratch_inputs = inputs;
         self.scratch_freq = freq;
+        Ok(())
     }
 
     /// The range state after the last encoded frame; a conformant decoder

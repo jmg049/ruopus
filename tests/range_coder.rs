@@ -7,6 +7,14 @@
 //! decoder and encoder mutual oracles: an error in either side's arithmetic
 //! desynchronizes the pair almost immediately.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    reason = "tests may panic on failure"
+)]
+
 use ruopus::{RangeDecoder, RangeEncoder};
 
 /// A small deterministic PRNG (xorshift32) so property-style tests need no

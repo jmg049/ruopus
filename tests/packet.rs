@@ -1,6 +1,14 @@
 //! Packet framing tests, including the worked examples of RFC 6716 §3.3 and
 //! one test per well-formedness requirement [R1]-[R7].
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    reason = "tests may panic on failure"
+)]
+
 use ruopus::{Bandwidth, FrameSize, Mode, Packet, PacketError, Toc};
 
 #[test]
@@ -22,7 +30,7 @@ fn toc_table_2_is_complete() {
         (31, Mode::CeltOnly, Bandwidth::FullBand, FrameSize::Ms20),
     ];
     for (config, mode, bw, size) in cases {
-        let toc = Toc::from_parts(config, false, 0);
+        let toc = Toc::try_from_parts(config, false, 0).unwrap();
         assert_eq!(toc.config(), config);
         assert_eq!(toc.mode(), mode, "config {config}");
         assert_eq!(toc.bandwidth(), bw, "config {config}");
@@ -30,7 +38,7 @@ fn toc_table_2_is_complete() {
         assert_eq!(Toc::new(toc.byte()), toc, "round-trip config {config}");
     }
 
-    let stereo = Toc::from_parts(31, true, 3);
+    let stereo = Toc::try_from_parts(31, true, 3).unwrap();
     assert_eq!(stereo.byte(), 0xFF);
     assert!(stereo.stereo());
     assert_eq!(stereo.channels(), 2);

@@ -122,13 +122,14 @@ impl<W: Write> OggOpusStreamEncoder<W> {
         if channels != 1 && channels != 2 {
             return Err(OggStreamError::InvalidInput("channels must be 1 or 2"));
         }
-        let head = OpusHead::family0(
+        let head = OpusHead::try_family0(
             channels as u8,
             pre_skip_for_bitrate(options.bitrate),
             options.input_sample_rate,
-        );
+        )
+        .map_err(|_| OggStreamError::InvalidInput("channels must be 1 or 2"))?;
         let writer = OggOpusStreamWriter::new(writer, &head, &options.tags, options.serial)?;
-        let mut encoder = OpusEncoder::new(channels);
+        let mut encoder = OpusEncoder::try_new(channels).unwrap();
         encoder.set_bandwidth(Bandwidth::FullBand);
         encoder.set_bitrate(Some(options.bitrate));
         Ok(OggOpusStreamEncoder {

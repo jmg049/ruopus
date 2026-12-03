@@ -35,6 +35,17 @@ def test_decode_lost_mono_shape_dtype_contiguous():
     assert pcm.flags["C_CONTIGUOUS"]  # interleaved (frames, channels)
 
 
+@pytest.mark.parametrize("frame_size", [1, 100, 961, 5880])
+def test_decode_lost_rejects_bad_frame_sizes(frame_size):
+    enc = op.OpusEncoder(1)
+    dec = OpusDecoder(1)
+    dec.decode_packet(enc.encode(np.zeros(960, dtype=np.float32)))
+    with pytest.raises(ValueError):
+        dec.decode_lost(frame_size)
+    with pytest.raises(ValueError):
+        dec.decode_fec(enc.encode(np.zeros(960, dtype=np.float32)), frame_size)
+
+
 def test_decode_lost_stereo_and_rate():
     dec = OpusDecoder(2, sample_rate=24000)
     assert dec.channels == 2 and dec.sample_rate == 24000

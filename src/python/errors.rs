@@ -50,7 +50,11 @@ create_exception!(
 
 impl From<crate::packet::PacketError> for pyo3::PyErr {
     fn from(e: crate::packet::PacketError) -> Self {
-        PacketError::new_err(e.to_string())
+        match e {
+            // A bad frame size is a bad argument, not a bad packet.
+            crate::packet::PacketError::InvalidFrameSize => pyo3::exceptions::PyValueError::new_err(e.to_string()),
+            _ => PacketError::new_err(e.to_string()),
+        }
     }
 }
 

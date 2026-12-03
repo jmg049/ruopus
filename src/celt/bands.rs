@@ -734,10 +734,8 @@ fn quant_band_stereo(
 /// collapse masks (channel-interleaved) for the anti-collapse stage, and the
 /// updated noise seed.
 ///
-/// # Panics
-///
-/// Panics if `dual_stereo` is set without a `y` channel (an allocation for
-/// stereo applied to mono input - a caller bug).
+/// Without a `y` channel, each band is coded as mono even when
+/// `dual_stereo` is set.
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors the reference quant_all_bands signature"
@@ -870,8 +868,8 @@ pub fn quant_all_bands(
         }
 
         let xb = &mut x[band_start..band_end];
-        if dual_stereo {
-            let yb = &mut y.as_mut().expect("dual stereo requires Y")[band_start..band_end];
+        if let (true, Some(yall)) = (dual_stereo, y.as_mut()) {
+            let yb = &mut yall[band_start..band_end];
             let lowband1 = effective_lowband.map(|e| norm[e..e + n].to_vec());
             x_cm = quant_band(
                 &mut ctx,

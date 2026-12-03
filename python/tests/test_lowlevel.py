@@ -44,6 +44,18 @@ def test_silk_encoder_validation_and_props():
         ll.SilkEncoder(16, 3)  # bad nb_subfr
     with pytest.raises(ValueError):
         enc.encode(np.zeros(7, dtype=np.int16))  # not a whole frame
+    # 60 ms (three 20 ms frames) is the longest SILK packet.
+    with pytest.raises(ValueError):
+        enc.encode(np.zeros(4 * 320, dtype=np.int16))
+    with pytest.raises(ValueError):
+        enc.encode_capped(np.zeros(4 * 320, dtype=np.int16), 200)
+    assert len(enc.encode(np.zeros(3 * 320, dtype=np.int16))) > 0
+    # A 10 ms encoder takes one frame.
+    with pytest.raises(ValueError):
+        ll.SilkEncoder(16, 2).encode(np.zeros(2 * 160, dtype=np.int16))
+    stereo = ll.SilkStereoEncoder(16, 4)
+    with pytest.raises(ValueError):
+        stereo.encode(np.zeros(4 * 320, dtype=np.int16), np.zeros(4 * 320, dtype=np.int16))
 
 
 def test_silk_stereo_encode():
@@ -90,3 +102,49 @@ def test_celt_encode_and_conceal():
     dec = ll.CeltDecoder(1)
     lost = dec.decode_lost(960, 0, 21)
     assert lost.shape == (960, 1) and lost.dtype == np.float32
+
+
+def test_lpc_functions_accept_strided_arrays():
+    sig = (0.3 * np.sin(np.arange(2048) * 0.05)).astype(np.float32)
+    strided = sig[::2]
+    assert not strided.flags["C_CONTIGUOUS"]
+    np.testing.assert_array_equal(
+        ll.compute_autocorrelation(strided, 8),
+        ll.compute_autocorrelation(np.ascontiguousarray(strided), 8),
+    )
+    dense = np.ascontiguousarray(strided)
+    coeffs = ll.lpc_analysis(strided, 8)
+    assert coeffs.coeffs == ll.lpc_analysis(dense, 8).coeffs
+    res = ll.lpc_residual(strided, coeffs)
+    np.testing.assert_array_equal(res, ll.lpc_residual(dense, coeffs))
+    res_strided = np.repeat(res, 2)[::2]
+    np.testing.assert_array_equal(ll.lpc_synthesis(res_strided, coeffs), ll.lpc_synthesis(res, coeffs))
+    assert ll.estimate_pitch(strided, 20, 200) == ll.estimate_pitch(dense, 20, 200)
+
+
+def test_silk_decoder_rejects_bad_controls():
+    dec = ll.SilkDecoder()
+    with pytest.raises(ValueError):
+        dec.decode(b"\x55" * 40, ll.DecControl(1, 1, 16000, 44100, 20))
+    with pytest.raises(ValueError):
+        dec.decode_fec(b"\x55" * 40, ll.DecControl(3, 1, 16000, 16000, 20))
+    with pytest.raises(ValueError):
+        dec.decode_lost(ll.DecControl(1, 1, 16000, 16000, 30))
+
+
+def test_celt_rejects_bad_arguments():
+    from ruopus import EncodeError
+
+    enc = ll.CeltEncoder(1)
+    frame = np.zeros(960, dtype=np.float32)
+    with pytest.raises(EncodeError):
+        enc.encode_frame(frame, 1)
+    with pytest.raises(EncodeError):
+        enc.encode_frame(frame[:900], 100)
+    with pytest.raises(EncodeError):
+        enc.encode_frame_bw(frame, 100, 22)
+    dec = ll.CeltDecoder(1)
+    with pytest.raises(ValueError):
+        dec.decode_lost(100, 0, 21)
+    with pytest.raises(ValueError):
+        dec.decode_lost(960, 0, 22)

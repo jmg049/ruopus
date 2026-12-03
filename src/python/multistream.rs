@@ -59,7 +59,8 @@ impl MultistreamDecoder {
         }
         Ok(Self {
             channels: mapping.len(),
-            inner: crate::multistream::MultistreamDecoder::with_rate(sample_rate, streams, coupled, &mapping),
+            inner: crate::multistream::MultistreamDecoder::try_with_rate(sample_rate, streams, coupled, &mapping)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
             sample_rate,
         })
     }
