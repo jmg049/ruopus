@@ -99,6 +99,12 @@ impl SilkEncoder {
         self.ch.set_bitrate(bps);
     }
 
+    /// Sets the bit count no coded frame may exceed (see
+    /// `SilkChannelEncoder::bit_limit`); only takes effect with `max_bits`.
+    pub(crate) fn set_bit_limit(&mut self, limit: Option<i32>) {
+        self.ch.bit_limit = limit;
+    }
+
     /// Sets the expected packet-loss percentage 0-100
     /// (`OPUS_SET_PACKET_LOSS_PERC`). When > 0, independently coded voiced
     /// frames raise their LTP scaling index for loss robustness, and any LBRR
@@ -378,6 +384,7 @@ struct StereoLbrrFrame {
 }
 
 /// A SILK encoder for one stereo stream (mid/side coding).
+#[derive(Clone)]
 pub struct SilkStereoEncoder {
     stereo: StereoEncState,
     mid: SilkChannelEncoder,
@@ -436,6 +443,14 @@ impl SilkStereoEncoder {
             lbrr_in_previous_packet: false,
             lbrr_prev: Vec::new(),
         }
+    }
+
+    /// Sets the bit count no coded frame may exceed, for the mid and the
+    /// side channel (see `SilkChannelEncoder::bit_limit`); only takes effect
+    /// with `max_bits`.
+    pub(crate) fn set_bit_limit(&mut self, limit: Option<i32>) {
+        self.mid.bit_limit = limit;
+        self.side.bit_limit = limit;
     }
 
     /// Sets the total (both channels) target bitrate (bps).
@@ -506,6 +521,51 @@ impl SilkStereoEncoder {
         let nbytes = bits.div_ceil(8).max(2);
         enc.try_shrink(nbytes).map_err(|_| EncodeError::InvalidBudget)?;
         enc.finalize().map_err(|_| EncodeError::InvalidBudget)
+    }
+
+    /// Encodes one stereo packet to a SILK payload of at most `max_payload`
+    /// bytes, the stereo form of [`SilkEncoder::try_encode_capped`]. Each
+    /// attempt caps every frame's size with the gain rate control; if that is
+    /// not enough, the bitrate is lowered and the packet coded again from a
+    /// snapshot. The encoder state advances exactly once on success.
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::InvalidFrameSize`] as for [`try_encode`](Self::try_encode);
+    /// [`EncodeError::InvalidBudget`] if even the lowest bitrate cannot fit
+    /// `max_payload`. The encoder state is unchanged then.
+    pub fn try_encode_capped(
+        &mut self,
+        left: &[i16],
+        right: &[i16],
+        max_payload: usize,
+    ) -> Result<Vec<u8>, EncodeError> {
+        self.check(left, right)?;
+        let max_bits = (max_payload.min(i32::MAX as usize / 8) * 8) as i32;
+        let snapshot = self.clone();
+        let mut bps = self.total_rate_bps;
+        for _ in 0..6 {
+            let mut enc = RangeEncoder::new(1275);
+            self.encode_frames(&mut enc, left, right, Some(max_bits));
+            let bits = (enc.tell_frac() as usize + 7) >> 3;
+            let nbytes = bits.div_ceil(8).max(2);
+            if nbytes <= max_payload {
+                let final_range = enc.range_size();
+                if let Ok(payload) = enc.try_shrink(nbytes).and_then(|()| enc.finalize()) {
+                    self.final_range = final_range;
+                    return Ok(payload);
+                }
+            }
+            // The gain rate control was not enough; lower the rate and retry.
+            *self = snapshot.clone();
+            if bps <= 6_000 {
+                break;
+            }
+            bps = (bps * 3 / 4).max(6_000);
+            self.set_bitrate(bps);
+        }
+        *self = snapshot;
+        Err(EncodeError::InvalidBudget)
     }
 
     /// Checks that `left` and `right` are one valid packet's worth of frames.

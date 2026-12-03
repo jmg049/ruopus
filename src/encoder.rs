@@ -932,7 +932,21 @@ impl OpusEncoder {
             1920 | 2880 => self.encode_silk(pcm, max_bytes), // 40/60 ms: SILK only
             480 | 960 => {
                 let bw = self.bandwidth;
-                match self.decide_mode(&analysis, bw) {
+                let frame_ms = per_ch / 48;
+                let mut mode = self.decide_mode(&analysis, bw);
+                // A budget under 6 kb/s (9 kb/s for 10 ms frames) is too small
+                // for SILK: code CELT, as the reference encoder does.
+                let min_rate = if frame_ms == 10 { 9_000 } else { 6_000 };
+                if max_bytes * 8 * 1000 / frame_ms < min_rate {
+                    mode = ChosenMode::Celt;
+                }
+                // Hybrid needs about 15 kb/s: SILK codes the low band and CELT
+                // the rest. Below that, code wideband SILK instead, as the
+                // reference encoder does.
+                if mode == ChosenMode::Hybrid && self.hybrid_bytes(frame_ms, max_bytes) * 8 * 1000 / frame_ms < 15_000 {
+                    mode = ChosenMode::Silk;
+                }
+                match mode {
                     ChosenMode::Silk => {
                         // SILK tops out at wideband; if the analysis/rate left a
                         // wider bandwidth, narrow to WB for the SILK coder.
@@ -1110,6 +1124,8 @@ impl OpusEncoder {
             };
             let (silk, resampler, _, _) = self.silk.insert(slot);
             silk.set_bitrate(bitrate.clamp(5000, 80_000));
+            // The hybrid path's hard limit does not apply to SILK-only packets.
+            silk.set_bit_limit(None);
             silk.set_complexity(self.complexity);
             silk.set_inband_fec(self.use_inband_fec);
             silk.set_packet_loss_perc(i32::from(self.packet_loss_perc));
@@ -1136,6 +1152,7 @@ impl OpusEncoder {
             };
             let (silk, rl, rr, _, _) = self.silk_stereo.insert(slot);
             silk.set_bitrate(bitrate.clamp(5000, 100_000));
+            silk.set_bit_limit(None);
             silk.set_complexity(self.complexity);
             silk.set_inband_fec(self.use_inband_fec);
             silk.set_packet_loss_perc(i32::from(self.packet_loss_perc));
@@ -1143,7 +1160,8 @@ impl OpusEncoder {
             let rf: Vec<f32> = pcm.iter().skip(1).step_by(2).copied().collect();
             let li = rl.process(&lf);
             let ri = rr.process(&rf);
-            let p = silk.try_encode(&li, &ri)?;
+            // Closed-loop rate control: fit the byte budget (less the TOC).
+            let p = silk.try_encode_capped(&li, &ri, max_bytes - 1)?;
             self.last_final_range = silk.final_range();
             p
         };
@@ -1158,6 +1176,15 @@ impl OpusEncoder {
         packet.push(toc);
         packet.extend_from_slice(&payload);
         Ok(packet)
+    }
+
+    /// The byte budget of a hybrid packet's payload (after the TOC byte) for
+    /// `frame_ms` (10 or 20): the target bitrate's share, at least 20 bytes,
+    /// and at most `max_bytes - 1` so the whole packet fits `max_bytes` (a
+    /// small `max_bytes` wins over the 20-byte floor).
+    fn hybrid_bytes(&self, frame_ms: usize, max_bytes: usize) -> usize {
+        let target = self.target_bitrate.map_or(32_000, |b| b as usize);
+        (target * frame_ms / 8000).max(20).min(max_bytes.saturating_sub(1))
     }
 
     /// Encodes one frame as a **hybrid** Opus packet (mono or stereo, 10/20 ms,
@@ -1195,13 +1222,15 @@ impl OpusEncoder {
         // use so the CELT high band always has room (`celt_floor`, scaled by
         // the number of high bands it codes).
         let target = self.target_bitrate.map_or(32_000, |b| b as i32);
-        // A budget under 20 bytes wins over the 20-byte floor.
-        let nb_bytes = ((target * frame_ms as i32 / 8000) as usize).max(20).min(max_bytes);
+        let nb_bytes = self.hybrid_bytes(frame_ms, max_bytes);
         let swb = matches!(self.bandwidth, Bandwidth::SuperWideBand);
         let coded_ch = self.coded_channels();
         let silk_bps = compute_silk_rate_for_hybrid(target, swb, coded_ch as i32);
         let celt_floor = (celt_end - 17) * 3 + 3;
         let silk_cap = nb_bytes.saturating_sub(celt_floor).max(8);
+        // SILK may run past `silk_cap` when rate control cannot get under it,
+        // but never past the whole packet: CELT then codes what room is left.
+        let silk_limit = (nb_bytes * 8) as i32;
 
         // High-pass and (when forcing mono) downmix to the coded layout.
         let pcm = self.prepare_input(pcm);
@@ -1226,6 +1255,7 @@ impl OpusEncoder {
             };
             let (silk, resampler, _, _) = self.silk.insert(slot);
             silk.set_bitrate(silk_bps);
+            silk.set_bit_limit(Some(silk_limit));
             silk.set_complexity(self.complexity);
             // Hybrid in-band FEC: the LBRR copy shares the SILK byte budget with
             // the regular low band. `try_encode_into` measures the LBRR cost against
@@ -1254,6 +1284,7 @@ impl OpusEncoder {
             };
             let (silk, rl, rr, _, _) = self.silk_stereo.insert(slot);
             silk.set_bitrate(silk_bps);
+            silk.set_bit_limit(Some(silk_limit));
             silk.set_complexity(self.complexity);
             // Hybrid stereo in-band FEC: the LBRR copy shares the SILK byte
             // budget, measured against `max_bits` and skipped when it would

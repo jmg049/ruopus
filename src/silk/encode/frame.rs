@@ -105,6 +105,13 @@ pub(crate) struct SilkChannelEncoder {
     /// Reused rate-control snapshot (NSQ state + entropy history), so the
     /// gain-bisection fallback does not clone the NSQ `Vec`s every frame.
     snap_nsq: NsqState,
+    /// The bit count (as `enc.tell()` measures it) a coded frame must never
+    /// exceed, or `None`. Used by hybrid packets, where SILK going past the
+    /// packet's end would leave no valid packet at all. A frame that is still
+    /// over this limit after rate control is coded again with no pulses and
+    /// unchanged gains, which costs only the side information (the
+    /// reference encoder's last-resort step).
+    pub(crate) bit_limit: Option<i32>,
 }
 
 impl SilkChannelEncoder {
@@ -138,6 +145,7 @@ impl SilkChannelEncoder {
             scratch_lpc_in: Vec::new(),
             scratch_pulses: Vec::new(),
             snap_nsq: NsqState::new(),
+            bit_limit: None,
         }
     }
 
@@ -812,6 +820,37 @@ impl SilkChannelEncoder {
                 self.ec_prev = *ec0;
                 self.last_gain_index = *lg0;
                 indices.gains_indices = *gi0;
+            }
+        }
+        // Last resort: still over the hard limit, so code the frame with no
+        // pulses and the previous frame's gain, as the reference encoder does.
+        // The side information alone is small enough to fit any hybrid packet.
+        // The NSQ state stays as the last attempt left it, also as in the
+        // reference.
+        if let (Some(limit), Some((enc0, ec0))) = (self.bit_limit, snap_enc.as_ref()) {
+            if enc.tell() as i32 > limit {
+                enc.clone_from(enc0);
+                self.ec_prev = *ec0;
+                self.last_gain_index = last_gain_prev;
+                indices.gains_indices[..self.nb_subfr].fill(4); // a gain change of zero
+                if cond_coding != CondCoding::Conditionally {
+                    indices.gains_indices[0] = last_gain_prev;
+                }
+                pulses.fill(0);
+                // The loop may have changed the offset type after its last
+                // coding; code the one the indices carry.
+                quant_offset_type = indices.quant_offset_type as _;
+                encode_indices(
+                    enc,
+                    &indices,
+                    self.fs_khz,
+                    self.nb_subfr,
+                    false,
+                    true,
+                    cond_coding,
+                    &mut self.ec_prev,
+                );
+                encode_pulses(enc, signal_type, quant_offset_type, &pulses, frame_length);
             }
         }
         // `indices`/`pulses`/`quant_offset_type` now hold the chosen attempt and
