@@ -2061,14 +2061,14 @@ does. The input is never resampled to 48~kHz first. Instead:
         super-wideband at 24~kHz. Hybrid needs super-wideband, so below
         24~kHz each frame is SILK or CELT.
   \item SILK resamples the input straight to its 8, 12 or 16~kHz internal
-        rate with the reference encoder's resampler, whose built-in delays
-        keep the decoded SILK signal lined up the same way at every input
-        rate.
+        rate with the reference encoder's resampler.
   \item CELT treats the input as 48~kHz audio by putting zeros between the
         samples. That copies the spectrum above the input's Nyquist
         frequency, so after the MDCT the encoder clears those bins and
         scales the rest up to make up for the zeros. The CELT delay stays
         120 samples at 48~kHz.
+  \item The SILK input is held back so that SILK has the same delay as
+        CELT, within one input sample, at every input rate.
 \end{itemize}
 Frame sizes are counted at the input rate (a 20~ms frame is 320 samples at
 16~kHz), but pre-skip and granule positions stay in 48~kHz samples, as
@@ -2198,7 +2198,9 @@ that page, which lets a player seek and compute durations precisely.
   (the SILK resampler, the CELT overlap) introduce a fixed delay, so the first
   decoded samples are startup transient rather than real audio. \termdef{Pre-
   skip}, stored in OpusHead, tells the player how many leading 48~kHz samples to
-  discard so the output aligns with the original input. At the other end, the
+  discard so the output aligns with the original input. This encoder's delay
+  is 120 samples in every mode, so the pre-skip it writes is 120 even when a
+  stream switches modes. At the other end, the
   final page's granule position can fall short of the samples the last packet
   actually produces, signaling \termdef{end-trim}: the player discards the
   trailing samples beyond the granule position. Together these let an Opus file

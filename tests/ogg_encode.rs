@@ -189,7 +189,7 @@ fn stream_encoder_writes_its_options() {
     };
     let pcm = signal(10_000, 2);
     let mut enc = OggOpusStreamEncoder::new(Vec::new(), 2, &options).expect("new");
-    assert_eq!(enc.head().pre_skip, 69);
+    assert_eq!(enc.head().pre_skip, 120);
     enc.write(&pcm).expect("write");
     let file = enc.finish().expect("finish");
 

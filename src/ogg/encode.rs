@@ -56,30 +56,11 @@ impl Default for OggOpusEncodeOptions {
     }
 }
 
-/// The pre-skip, in 48 kHz samples, for the mode [`OpusEncoder::encode_auto`]
-/// picks at `bitrate` for input at `fs_hz` with the widest bandwidth that rate
-/// carries.
-///
-/// At 24 and 48 kHz the encoder codes hybrid at or below 40 kb/s (pre-skip
-/// 69) and CELT above (120, the CELT window overlap). At 16 kHz and below it
-/// codes SILK at or below 24 kb/s and CELT above. The SILK delay depends on
-/// its internal rate, which the input rate fixes here: measured at the
-/// 48 kHz output, it is 70 samples for narrowband (8 kHz input), 67 for
-/// mediumband (12 kHz) and 68 for wideband (16 kHz), the same as for 48 kHz
-/// input at those bandwidths.
-pub(crate) const fn pre_skip_for(bitrate: u32, fs_hz: u32) -> u16 {
-    if fs_hz >= 24_000 {
-        return if bitrate > 40_000 { 120 } else { 69 };
-    }
-    if bitrate > 24_000 {
-        return 120;
-    }
-    match fs_hz {
-        8_000 => 70,
-        12_000 => 67,
-        _ => 68,
-    }
-}
+/// The pre-skip in 48 kHz samples: the encoder's delay, which is the same
+/// in every mode and at every input rate (see [`OpusEncoder::lookahead`]).
+/// A stream that switches modes keeps its timing, so one pre-skip fits all
+/// of it.
+const PRE_SKIP: u16 = 120;
 
 /// Encodes PCM at 48, 24, 16, 12 or 8 kHz, given a piece at a time, into an
 /// Ogg Opus file written to any [`Write`] (RFC 7845).
@@ -157,7 +138,7 @@ impl<W: Write> OggOpusStreamEncoder<W> {
         // The widest bandwidth the input rate carries.
         encoder.set_bandwidth(Bandwidth::FullBand);
         encoder.set_bitrate(Some(options.bitrate));
-        let head = OpusHead::try_family0(channels as u8, pre_skip_for(options.bitrate, fs_hz), fs_hz)
+        let head = OpusHead::try_family0(channels as u8, PRE_SKIP, fs_hz)
             .map_err(|_| OggStreamError::InvalidInput("channels must be 1 or 2"))?;
         let writer = OggOpusStreamWriter::new(writer, &head, &options.tags, options.serial)?;
         let frame_len = fs_hz as usize / 50;

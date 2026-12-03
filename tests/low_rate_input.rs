@@ -213,8 +213,9 @@ fn hybrid_needs_24_khz_or_more() {
     }
 }
 
-/// Each mode at each rate keeps its 48 kHz-path delay and comes within
-/// 1.5 dB of the 48 kHz path's SNR on the same tones, made at 48 kHz.
+/// Each mode at each rate keeps its 48 kHz-path delay, to within one input
+/// sample, and comes within 1.5 dB of the 48 kHz path's SNR on the same
+/// tones, made at 48 kHz.
 #[test]
 fn every_mode_round_trips_at_every_rate() {
     let reference48 = tones(48_000, 48_000, 1);
@@ -237,8 +238,9 @@ fn every_mode_round_trips_at_every_rate() {
             assert_eq!(toc.mode(), want_mode, "fs={fs}");
 
             let (delay, snr) = best_snr(&reference48, &out48, 200, 4800);
+            let up = (48_000 / fs) as usize;
             assert!(
-                delay.abs_diff(ref_delay) <= 3,
+                delay.abs_diff(ref_delay) <= up,
                 "fs={fs} {mode:?}: delay {delay}, 48 kHz path {ref_delay}"
             );
             assert!(
@@ -333,15 +335,16 @@ fn ogg_stream_encoder_codes_at_the_input_rate() {
             assert_eq!(last_granule, (frames * up) as u64 + pre_skip);
 
             // Pre-skip removes the encoder delay, so the output lines up with
-            // the input. At 16 kHz and below each file uses one mode (SILK
-            // at 24 kb/s or less, CELT above), so it lines up within one
-            // 48 kHz sample and keeps the tones. At 24 and 48 kHz and 40 kb/s
-            // or less, `encode_auto` mixes hybrid frames with CELT frames,
-            // whose delays differ, so only the CELT-only case is checked.
-            let single_mode = fs <= 16_000 || bitrate > 40_000;
-            if single_mode {
+            // the input to within one input sample. At 24 and 48 kHz and
+            // 40 kb/s or less the file is hybrid, which does not follow these
+            // quiet tones' waveform closely enough to measure a delay by SNR;
+            // `tests/mode_switching.rs` checks the hybrid delay instead.
+            if fs <= 16_000 || bitrate > 40_000 {
                 let (delay, snr) = early_or_late_snr(&reference48, &out, 8, 4800);
-                assert!(delay.abs() <= 1, "fs={fs} br={bitrate}: off by {delay} samples");
+                assert!(
+                    delay.unsigned_abs() <= up,
+                    "fs={fs} br={bitrate}: off by {delay} samples"
+                );
                 assert!(snr > 9.0, "fs={fs} br={bitrate}: SNR {snr:.1} dB");
             }
         }

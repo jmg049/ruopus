@@ -145,14 +145,15 @@ Constructing frames of the right size:
 Encoder Lookahead
 -----------------
 
-The encoder adds a small amount of algorithmic delay (``pre_skip``) so the
-MDCT windows can overlap properly. Read it from the encoder:
+The encoder adds a small delay (``pre_skip``): 120 samples at 48 kHz in
+every mode. CELT needs it so the MDCT windows can overlap, and SILK and
+hybrid frames are held back to match. Read it from the encoder:
 
 .. code-block:: python
 
    enc = ruopus.OpusEncoder(2)
    print(f"Lookahead: {enc.lookahead} samples at 48 kHz")
-   # Typically 120 for fullband CELT (the MDCT overlap)
+   # 120
 
 When the decoded output is aligned with the input for round-trip testing,
 skip the first ``enc.lookahead`` output samples.

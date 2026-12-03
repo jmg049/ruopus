@@ -186,6 +186,37 @@ impl CeltEncoder {
         self.upsample = upsample;
     }
 
+    /// Fills the MDCT overlap of a fresh encoder from `history`: the input
+    /// just before the next frame (interleaved, at the input rate, newest
+    /// last). With it, the first frame after a mode switch starts from the
+    /// real signal instead of silence, as the reference encoder's prefill
+    /// does. Missing history counts as silence.
+    pub(crate) fn prime_overlap(&mut self, history: &[f32]) {
+        let channels = self.channels;
+        let up = self.upsample.max(1);
+        let frames = history.len() / channels;
+        // The value at 48 kHz position `p` before the frame (`p` = 1 is the
+        // last sample), scaled like `encode_core`: input samples sit on
+        // multiples of `up`, with zeros between.
+        let at = |c: usize, p: usize| -> f32 {
+            if p % up != 0 {
+                return 0.0;
+            }
+            match frames.checked_sub(p / up) {
+                Some(i) => history.get(i * channels + c).copied().unwrap_or(0.0) * 32768.0,
+                None => 0.0,
+            }
+        };
+        for c in 0..channels.min(2) {
+            for (j, dst) in self.in_mem[c].iter_mut().enumerate() {
+                // `in_mem[j]` holds position OVERLAP - j before the frame.
+                let p = OVERLAP - j;
+                *dst = at(c, p) - PREEMPH_COEF * at(c, p + 1);
+            }
+            self.preemph_mem[c] = PREEMPH_COEF * at(c, 1);
+        }
+    }
+
     /// Encodes one fullband frame of `pcm` (interleaved f32 in `[-1, 1]`;
     /// 120, 240, 480 or 960 samples per channel at 48 kHz) into `nb_bytes`.
     ///

@@ -170,9 +170,9 @@ print(fs.tenth_ms, fs.samples_per_channel_48k)   # 200, 960
 Passing a duration one of \code{encode}, \code{encode\_silk}, or
 \code{encode\_hybrid} does not support raises \code{EncodeError}.
 \code{enc.lookahead} reports the
-encoder's algorithmic delay in samples (120 for the default fullband CELT
-configuration, i.e.\ the MDCT overlap of \cref{subsec:mdct}) -- skip that many
-leading output samples when aligning a round-trip for testing.
+encoder's delay in 48~kHz samples: 120 in every mode, the MDCT overlap of
+\cref{subsec:mdct}, with SILK and hybrid frames held back to match. Skip
+that many leading output samples when aligning a round trip for testing.
 
 \needspace{8\baselineskip}
 \subsection{Ogg Opus Files}\label{subsec:python_ogg}

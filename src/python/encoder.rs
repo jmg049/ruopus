@@ -348,8 +348,8 @@ impl OpusEncoder {
     /// (``OPUS_GET_LOOKAHEAD``).
     ///
     /// The number of leading output samples to skip (``pre_skip``) to align the
-    /// decoded output with the input. 120 for the default fullband CELT mode
-    /// (the MDCT overlap), measured from a unit-impulse round trip.
+    /// decoded output with the input: 120 in every mode. CELT's delay is its
+    /// MDCT overlap, and SILK and hybrid frames are held back to match it.
     #[getter]
     fn lookahead(&self) -> u32 {
         self.inner.lookahead()

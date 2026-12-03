@@ -50,9 +50,5 @@ rate) - fine for DTX gating, but the SILK VAD would be marginally more accurate.
 
 ## Other
 
-- `encode_ogg_opus` `pre_skip` is mode-aware (120 CELT / 69 hybrid) and
-  cross-decoder-aligned at zero lag; a stream that switches modes mid-file
-  would still use one fixed value.
-
 - The CELT-only path fills `max_bytes` (CBR) or shrinks to the VBR target;
   there is no constrained-VBR mode.

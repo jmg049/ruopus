@@ -256,7 +256,7 @@ def test_encoder_options_round_trip():
         serial=1234,
         input_sample_rate=24000,
     )
-    assert enc.head.pre_skip == 69
+    assert enc.head.pre_skip == 120
     enc.write(pcm)
     data = enc.finish()
     dec = OggOpusStreamDecoder(data)

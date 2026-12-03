@@ -219,6 +219,37 @@ const fn min_bandwidth(a: Bandwidth, b: Bandwidth) -> Bandwidth {
     if (a as u8) <= (b as u8) { a } else { b }
 }
 
+/// How many input samples the SILK input is held back so SILK's delay
+/// matches CELT's, at input rate `fs_hz` and SILK internal rate
+/// `internal_khz`.
+///
+/// CELT's delay is its 120-sample MDCT overlap at 48 kHz (`120 / up` input
+/// samples, where `up` is `48 kHz / fs_hz`). SILK's own delay comes from the
+/// resamplers on both sides and is 66 to 70 samples at 48 kHz, depending on
+/// the rate pair. These values were measured from encoder to decoder on
+/// tones and on noise, decoding both at the input rate and at 48 kHz. With
+/// them every mode has a delay within one input sample of CELT's at either
+/// output rate (within about 1.2 samples at 48 kHz input), so a stream can
+/// switch modes without a jump in timing.
+const fn silk_hold_back(fs_hz: u32, internal_khz: i32) -> usize {
+    match (fs_hz, internal_khz) {
+        (48_000, 8) => 51,
+        (48_000, 12) => 54,
+        (48_000, _) => 53,
+        (24_000, 8) => 26,
+        (24_000, 12) => 27,
+        (24_000, _) => 26,
+        (16_000, 8) => 18,
+        (16_000, _) => 17,
+        (12_000, _) => 13,
+        _ => 9,
+    }
+}
+
+/// Input frames of history the encoder keeps per channel: enough for the
+/// longest SILK hold-back and for CELT's 120-sample overlap plus one.
+const HISTORY_FRAMES: usize = 128;
+
 /// A pure-Rust Opus encoder for PCM at 48, 24, 16, 12 or 8 kHz, producing CELT, SILK (mono/stereo) and
 /// hybrid packets; [`encode_auto`](Self::encode_auto) chooses the mode.
 ///
@@ -308,6 +339,13 @@ pub struct OpusEncoder {
     fs_hz: u32,
     /// 48 kHz over the input rate: 1, 2, 3, 4 or 6.
     upsample: usize,
+    /// The last [`HISTORY_FRAMES`] frames of high-passed input, at the coded
+    /// channel count, interleaved, newest last. Feeds the SILK hold-back and
+    /// primes CELT after a mode switch.
+    history: Vec<f32>,
+    /// The mode of the last packet coded, for the state resets a decoder
+    /// applies when the mode changes (RFC 6716 section 4.5).
+    prev_mode: Option<ChosenMode>,
 }
 
 impl OpusEncoder {
@@ -380,6 +418,8 @@ impl OpusEncoder {
             packet_loss_perc: 0,
             fs_hz,
             upsample,
+            history: vec![0.0; HISTORY_FRAMES * channels],
+            prev_mode: None,
         })
     }
 
@@ -423,6 +463,8 @@ impl OpusEncoder {
         // `signal`, `application`, `max_bandwidth`, `bandwidth_forced` are
         // configuration and survive a reset; the hysteresis state is history.
         self.mode_music_smooth = 0.5;
+        self.history = vec![0.0; HISTORY_FRAMES * self.coded_channels()];
+        self.prev_mode = None;
     }
 
     /// The configured number of channels (1 or 2).
@@ -995,16 +1037,16 @@ impl OpusEncoder {
     /// (`OPUS_GET_LOOKAHEAD`) - the number of leading output samples the decoder
     /// should skip (`pre_skip`) to align its output with the input.
     ///
-    /// The default mode is fullband CELT, whose delay is the MDCT overlap
-    /// ([`crate::celt`] codes a 120-sample window at 48 kHz). This is not a
-    /// fabricated constant: encoding a unit impulse and locating it in the
-    /// decoded output puts the peak exactly 120 samples late (see the
-    /// `lookahead_matches_measured_impulse_delay` test), matching the
-    /// `pre_skip = 120` that [`encode_ogg_opus`] writes for the CELT path and
-    /// libopus's own fullband CELT lookahead.
+    /// Every mode has this delay. CELT's delay is its 120-sample MDCT overlap
+    /// at 48 kHz. SILK's own delay is shorter (66 to 70 samples, from its
+    /// resamplers), so the SILK input is held back by the difference. Hybrid
+    /// packets code both bands with this delay too. So a stream that
+    /// switches modes keeps its timing, and one pre-skip of 120 fits the
+    /// whole stream. The `lookahead_matches_measured_impulse_delay` test and
+    /// `tests/mode_switching.rs` measure it.
     #[must_use]
     pub const fn lookahead(&self) -> u32 {
-        // CELT MDCT overlap at 48 kHz; the default (and highest-delay) mode.
+        // CELT's MDCT overlap at 48 kHz; SILK is held back to match it.
         120
     }
 
@@ -1018,6 +1060,17 @@ impl OpusEncoder {
     /// per channel (120, 240, 480 or 960 samples at 48 kHz);
     /// [`EncodeError::InvalidBudget`] if `max_bytes` is outside `3..=1275`.
     pub fn encode(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
+        // A failed call leaves the input state as it was, so the frame can be
+        // coded again (by another mode, or with a larger budget).
+        let hp_mem = self.hp_mem;
+        let r = self.encode_celt_inner(pcm, max_bytes);
+        if r.is_err() {
+            self.hp_mem = hp_mem;
+        }
+        r
+    }
+
+    fn encode_celt_inner(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
         if self.channels == 0 || pcm.len() % self.channels != 0 {
             return Err(EncodeError::InvalidFrameSize);
         }
@@ -1047,6 +1100,7 @@ impl OpusEncoder {
 
         // High-pass and (when forcing mono) downmix to the coded layout.
         let pcm = self.prepare_input(pcm);
+        self.switch_mode(ChosenMode::Celt);
         let payload = if let (Some(br), false) = (self.target_bitrate, self.vbr) {
             // CBR: a fixed byte count for this frame at the target rate
             // (bits = bitrate * samples / 48000; bytes = bits / 8), coded with
@@ -1060,6 +1114,8 @@ impl OpusEncoder {
             self.celt.try_encode_frame_bw(&pcm, max_bytes - 1, end)?
         };
         self.last_final_range = self.celt.final_range();
+        self.push_history(&pcm);
+        self.prev_mode = Some(ChosenMode::Celt);
         let mut packet = Vec::with_capacity(payload.len() + 1);
         packet.push(toc);
         packet.extend_from_slice(&payload);
@@ -1081,6 +1137,17 @@ impl OpusEncoder {
     /// (per channel); [`EncodeError::InvalidBudget`] if the packet would
     /// exceed `max_bytes` (`3..=1275`).
     pub fn encode_silk(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
+        // A failed call leaves the input state as it was, so the frame can be
+        // coded again (by another mode, or with a larger budget).
+        let hp_mem = self.hp_mem;
+        let r = self.encode_silk_inner(pcm, max_bytes);
+        if r.is_err() {
+            self.hp_mem = hp_mem;
+        }
+        r
+    }
+
+    fn encode_silk_inner(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
         if self.channels == 0 || pcm.len() % self.channels != 0 {
             return Err(EncodeError::InvalidFrameSize);
         }
@@ -1104,9 +1171,12 @@ impl OpusEncoder {
         let nb_subfr = if frame_ms == 10 { 2 } else { 4 };
         let bitrate = self.target_bitrate.map_or(20_000, |b| b as i32);
 
-        // High-pass and (when forcing mono) downmix to the coded layout.
-        let pcm = self.prepare_input(pcm);
-        let pcm = pcm.as_slice();
+        // High-pass and (when forcing mono) downmix to the coded layout, then
+        // hold the SILK input back so its delay matches CELT's.
+        let prepared = self.prepare_input(pcm);
+        self.switch_mode(ChosenMode::Silk);
+        let held = self.held_back(&prepared, silk_hold_back(self.fs_hz, internal_khz));
+        let pcm = held.as_slice();
 
         let payload = if self.coded_channels() == 1 {
             let need_new = self
@@ -1169,6 +1239,8 @@ impl OpusEncoder {
         if payload.len() + 1 > max_bytes {
             return Err(EncodeError::InvalidBudget);
         }
+        self.push_history(&prepared);
+        self.prev_mode = Some(ChosenMode::Silk);
 
         let config = config_base + lm;
         let toc = (config << 3) | (u8::from(self.coded_channels() == 2) << 2); // code 0
@@ -1176,6 +1248,60 @@ impl OpusEncoder {
         packet.push(toc);
         packet.extend_from_slice(&payload);
         Ok(packet)
+    }
+
+    /// `pcm` (prepared input at the coded channel count) held back by `hold`
+    /// frames: the last `hold` frames of history, then `pcm` without its last
+    /// `hold` frames. The SILK coders take this, so their delay matches CELT's.
+    fn held_back(&self, pcm: &[f32], hold: usize) -> Vec<f32> {
+        let ch = self.coded_channels();
+        let hold = (hold * ch).min(self.history.len()).min(pcm.len());
+        let mut out = Vec::with_capacity(pcm.len());
+        out.extend_from_slice(&self.history[self.history.len() - hold..]);
+        out.extend_from_slice(&pcm[..pcm.len() - hold]);
+        out
+    }
+
+    /// Appends `pcm` (prepared input at the coded channel count) to the
+    /// history, keeping the newest [`HISTORY_FRAMES`] frames.
+    fn push_history(&mut self, pcm: &[f32]) {
+        let len = HISTORY_FRAMES * self.coded_channels();
+        if self.history.len() != len {
+            // The coded channel count changed: start from silence.
+            self.history = vec![0.0; len];
+        }
+        if pcm.len() >= len {
+            self.history.copy_from_slice(&pcm[pcm.len() - len..]);
+        } else {
+            self.history.copy_within(pcm.len().., 0);
+            let start = len - pcm.len();
+            self.history[start..].copy_from_slice(pcm);
+        }
+    }
+
+    /// Applies the decoder's state resets for a switch from the last
+    /// packet's mode to `mode` (RFC 6716 section 4.5), so encoder and
+    /// decoder keep predicting from the same state. A decoder starts a fresh
+    /// CELT decoder when a CELT-coded mode follows a different mode, and a
+    /// fresh SILK decoder when SILK or hybrid follows CELT-only. The fresh
+    /// CELT encoder gets its MDCT overlap from the recent input.
+    fn switch_mode(&mut self, mode: ChosenMode) {
+        let Some(prev) = self.prev_mode else { return };
+        if prev == mode {
+            return;
+        }
+        if mode != ChosenMode::Silk {
+            let ch = self.coded_channels();
+            let mut celt = self.new_celt(ch);
+            if self.history.len() == HISTORY_FRAMES * ch {
+                celt.prime_overlap(&self.history);
+            }
+            self.celt = celt;
+        }
+        if prev == ChosenMode::Celt {
+            self.silk = None;
+            self.silk_stereo = None;
+        }
     }
 
     /// The byte budget of a hybrid packet's payload (after the TOC byte) for
@@ -1198,6 +1324,17 @@ impl OpusEncoder {
     /// bandwidth is super-wideband or fullband; [`EncodeError::InvalidBudget`]
     /// if `max_bytes` is outside `3..=1275`.
     pub fn encode_hybrid(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
+        // A failed call leaves the input state as it was, so the frame can be
+        // coded again (by another mode, or with a larger budget).
+        let hp_mem = self.hp_mem;
+        let r = self.encode_hybrid_inner(pcm, max_bytes);
+        if r.is_err() {
+            self.hp_mem = hp_mem;
+        }
+        r
+    }
+
+    fn encode_hybrid_inner(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
         if self.channels == 0 || pcm.len() % self.channels != 0 {
             return Err(EncodeError::InvalidFrameSize);
         }
@@ -1232,9 +1369,13 @@ impl OpusEncoder {
         // but never past the whole packet: CELT then codes what room is left.
         let silk_limit = (nb_bytes * 8) as i32;
 
-        // High-pass and (when forcing mono) downmix to the coded layout.
-        let pcm = self.prepare_input(pcm);
-        let pcm = pcm.as_slice();
+        // High-pass and (when forcing mono) downmix to the coded layout. CELT
+        // codes the high band from this; SILK codes the low band from it held
+        // back, so both bands have CELT's delay.
+        let prepared = self.prepare_input(pcm);
+        self.switch_mode(ChosenMode::Hybrid);
+        let held = self.held_back(&prepared, silk_hold_back(self.fs_hz, 16));
+        let pcm = held.as_slice();
 
         let mut enc = RangeEncoder::new(nb_bytes);
         if coded_ch == 1 {
@@ -1307,13 +1448,15 @@ impl OpusEncoder {
         }
 
         // CELT high band into the same coder.
-        self.celt.encode_hybrid_into(&mut enc, pcm, nb_bytes, celt_end)?;
+        self.celt.encode_hybrid_into(&mut enc, &prepared, nb_bytes, celt_end)?;
         self.last_final_range = enc.range_size();
         // A loud frame whose SILK low band overruns its share can leave the
         // CELT high band no room within `nb_bytes`; surface that as a budget
         // error rather than panicking (the hybrid SILK/CELT rate split is not
         // yet adaptive - see the encoder notes).
         let payload = enc.finalize().map_err(|_| EncodeError::InvalidBudget)?;
+        self.push_history(&prepared);
+        self.prev_mode = Some(ChosenMode::Hybrid);
 
         let config = config_base + lm;
         let toc = (config << 3) | (u8::from(self.coded_channels() == 2) << 2); // code 0
@@ -1332,10 +1475,9 @@ impl OpusEncoder {
 /// the whole-buffer form of [`OggOpusStreamEncoder`].
 ///
 /// The file decodes back to exactly `pcm.len() / channels` frames, aligned
-/// with the input. `pre_skip` matches the delay of the mode fullband
-/// `encode_auto` selects for `bitrate` - 120 samples for CELT (> 40 kb/s),
-/// 69 for hybrid (≤ 40 kb/s) - and the last page's granule position trims
-/// the silence that pads the final packet.
+/// with the input. `pre_skip` is the encoder's delay, 120 samples in every
+/// mode, and the last page's granule position trims the silence that pads
+/// the final packet.
 ///
 /// # Errors
 ///
@@ -1545,8 +1687,9 @@ mod tests {
     /// with the input (delay-aligned by the 120-sample pre-skip).
     #[test]
     fn ogg_opus_file_round_trips() {
-        // (bitrate, expected pre_skip) - CELT above 40 kb/s, hybrid below.
-        for &(bitrate, want_pre_skip) in &[(64_000u32, 120u16), (32_000, 69)] {
+        // (bitrate, expected pre_skip): CELT above 40 kb/s, hybrid below,
+        // both with the same delay.
+        for &(bitrate, want_pre_skip) in &[(64_000u32, 120u16), (32_000, 120)] {
             for &channels in &[1usize, 2] {
                 // ~0.5 s of a tone, a whole number of 20 ms frames.
                 let per_ch = 960 * 25;
@@ -1862,8 +2005,11 @@ mod tests {
         let conc = recover(&off);
         assert!(rec.len() >= spf && conc.len() >= spf);
 
-        // Correlate the recovered tail (the FEC'd 40 ms) with the original.
-        let orig = make(3);
+        // Correlate the recovered tail (the FEC'd 40 ms) with the input it
+        // carries: packet 3's input delayed by the encoder's 120 samples, so
+        // it starts with the end of packet 2's tone.
+        let full: Vec<f32> = (0..6).flat_map(make).collect();
+        let orig = &full[3 * spf - 120..4 * spf - 120];
         let corr_of = |sig: &[f32]| -> f64 {
             let frame = &sig[sig.len() - spf..];
             (0..240usize)
