@@ -31,6 +31,14 @@ Ogg Opus
    :members:
    :show-inheritance:
 
+.. autoclass:: ruopus.OggOpusStreamDecoder
+   :members:
+   :show-inheritance:
+
+.. autoclass:: ruopus.OggOpusStreamEncoder
+   :members:
+   :show-inheritance:
+
 Packet Introspection
 --------------------
 

@@ -74,8 +74,9 @@ while dec.read_frames(&mut buf)? > 0 {
 }
 ```
 
-`OggOpusStreamReader` gives packets instead of PCM, and `OggOpusStreamWriter`
-writes pages to any `std::io::Write` as they fill.
+`OggOpusStreamEncoder` takes PCM a piece at a time and writes a complete
+Ogg Opus file to any `std::io::Write`. `OggOpusStreamReader` gives packets
+instead of PCM, and `OggOpusStreamWriter` writes packets as pages fill.
 
 ## Python
 

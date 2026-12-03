@@ -36,6 +36,8 @@ __all__ = [
     "Mode",
     "MultistreamDecoder",
     "OggError",
+    "OggOpusStreamDecoder",
+    "OggOpusStreamEncoder",
     "OpusDecoder",
     "OpusEncoder",
     "OpusError",

@@ -5,10 +5,11 @@ PyO3's `experimental-inspect` pass emits complete `.pyi` stubs (types *and*
 docstrings) straight from the Rust source, but two mechanical fixes are needed
 that the introspector cannot do itself:
 
-1. NumPy return/argument annotations are declared via
+1. NumPy, path and file annotations are declared as custom type strings via
    ``#[pyo3(signature = ... -> "numpy.typing.NDArray[...]")]`` (rust-numpy maps
    `PyArray` to `_typeshed.Incomplete`), but the introspector adds no
-   ``import numpy`` for those custom type strings.
+   ``import numpy``, ``import os`` or ``import typing`` for them. They are
+   added after the module docstring.
 2. The exception hierarchy is built with `create_exception!`, which the
    introspector cannot model: it omits the classes and tags the top module
    incomplete with a catch-all ``def __getattr__``. We strip that and inject the
@@ -36,7 +37,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-REQUIRED_IMPORTS = ("import numpy", "import numpy.typing")
+# Imports the custom annotation strings need, keyed by the text that shows
+# the annotation is present.
+REQUIRED_IMPORTS = {
+    "numpy.": ("import numpy", "import numpy.typing"),
+    "os.PathLike": ("import os",),
+    "typing.BinaryIO": ("import typing",),
+}
 GETATTR_TAINT = "def __getattr__(name: str) -> Incomplete: ..."
 EXCEPTION_STUB = '''
 class OpusError(Exception):
@@ -59,22 +66,39 @@ class EncodeError(OpusError):
     """
 
 class OggError(OpusError):
-    """Raised when decoding an Ogg Opus stream fails (bad container, bad packet,
-    or an unsupported channel-mapping family).
+    """Raised when reading an Ogg Opus stream fails: a bad container, a bad
+    packet, or a file that ends partway through a page.
 
-    Corresponds to the Rust ``ruopus::OggDecodeError``.
+    Corresponds to the Rust ``ruopus::OggDecodeError`` and
+    ``ruopus::ogg::OggStreamError``.
     """
 '''
 
 
+def end_of_docstring(lines: list[str]) -> int:
+    """Index of the first line after the module docstring (0 if none)."""
+    if not lines or not lines[0].startswith('"""'):
+        return 0
+    if lines[0].count('"""') >= 2:
+        return 1
+    for i in range(1, len(lines)):
+        if '"""' in lines[i]:
+            return i + 1
+    return len(lines)
+
+
 def patch_pyi(name: str, text: str) -> str:
     lines = text.splitlines()
-    if any("numpy." in ln for ln in lines):
+    missing = []
+    for marker, imports in REQUIRED_IMPORTS.items():
+        if any(marker in ln for ln in lines):
+            missing += [imp for imp in imports if imp not in lines and imp not in missing]
+    if missing:
+        body = end_of_docstring(lines)
         first_import = next(
-            (i for i, ln in enumerate(lines) if ln.startswith(("import ", "from "))),
+            (i for i in range(body, len(lines)) if lines[i].startswith(("import ", "from "))),
             len(lines),
         )
-        missing = [imp for imp in REQUIRED_IMPORTS if imp not in lines]
         lines[first_import:first_import] = missing
     if name.endswith("/__init__.pyi") or name.endswith("__init__.pyi"):
         lines = [ln for ln in lines if ln.strip() != GETATTR_TAINT]

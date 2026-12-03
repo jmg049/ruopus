@@ -17,6 +17,7 @@ mod lowlevel;
 mod multistream;
 mod numpy_io;
 mod ogg;
+mod ogg_stream;
 mod packet;
 
 /// Returns the `ruopus` crate version (the Rust ``CARGO_PKG_VERSION``).
@@ -61,6 +62,8 @@ mod ruopus {
     use super::multistream::MultistreamDecoder;
     #[pymodule_export]
     use super::ogg::{OpusHead, decode_ogg_opus, encode_ogg_opus};
+    #[pymodule_export]
+    use super::ogg_stream::{OggOpusStreamDecoder, OggOpusStreamEncoder};
     #[pymodule_export]
     use super::packet::{Packet, Toc};
     #[pymodule_export]

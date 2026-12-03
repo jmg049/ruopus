@@ -6,6 +6,7 @@ standard container for Opus audio. ruopus provides two convenience functions,
 :func:`~ruopus.encode_ogg_opus` and :func:`~ruopus.decode_ogg_opus`, that
 handle the full container round-trip in a single call, plus the
 :class:`~ruopus.OpusHead` identification-header object returned by the decoder.
+To work a chunk at a time, see `Streaming`_.
 
 Encoding to Ogg Opus
 --------------------
@@ -82,15 +83,17 @@ identification header:
    # Round-trip the header back to bytes (e.g. for remuxing):
    header_bytes = head.to_bytes()
 
-Channel-mapping family 0 (mono and stereo) is the only family currently
-supported by :func:`~ruopus.decode_ogg_opus`. For surround layouts, see
+:func:`~ruopus.decode_ogg_opus` decodes every channel mapping family,
+including surround files. To decode surround packets yourself, see
 :doc:`multistream`.
 
 Round-Trip Fidelity
 -------------------
 
-A full encode → decode round-trip introduces the encoder lookahead (typically
-120 samples) as latency and the codec's lossy compression artifacts:
+A full encode → decode round-trip gives back exactly as many frames as went
+in, lined up with the input. The pre-skip removes the encoder delay at the
+start, and the last page's granule position trims the padding at the end. The
+only difference is the codec's lossy compression:
 
 .. code-block:: python
 
@@ -101,10 +104,59 @@ A full encode → decode round-trip introduces the encoder lookahead (typically
    ogg      = ruopus.encode_ogg_opus(original, channels=1, bitrate=256_000)
    decoded, head = ruopus.decode_ogg_opus(ogg)
 
-   # The decoded length may differ slightly due to pre_skip and frame alignment
-   min_len = min(len(original), len(decoded))
-   rms_err = np.sqrt(np.mean((original[:min_len] - decoded[:min_len, 0]) ** 2))
+   assert decoded.shape == (len(original), 1)
+   rms_err = np.sqrt(np.mean((original - decoded[:, 0]) ** 2))
    print(f"RMS error vs original: {rms_err:.6f}")
+
+Streaming
+---------
+
+:class:`~ruopus.OggOpusStreamEncoder` and :class:`~ruopus.OggOpusStreamDecoder`
+work a chunk at a time, so a long file never has to fit in memory.
+
+The encoder takes PCM pieces of any length and writes each Ogg page as soon as
+it is full. The destination is a path, a binary file object, or ``None`` to
+build the file in memory. Leaving the ``with`` block calls
+:meth:`~ruopus.OggOpusStreamEncoder.finish`, which writes the end of the file:
+
+.. code-block:: python
+
+   import numpy as np
+   import ruopus
+
+   with ruopus.OggOpusStreamEncoder(
+       "speech.opus", 1, bitrate=48_000, tags={"TITLE": "Speech"}
+   ) as enc:
+       for chunk in microphone_chunks():      # float32, shape (n, 1)
+           enc.write(chunk)
+
+   # In memory: finish() returns the file as bytes.
+   enc = ruopus.OggOpusStreamEncoder(None, 2)
+   enc.write(np.zeros((48_000, 2), dtype=np.float32))
+   data = enc.finish()
+
+The decoder reads a path, ``bytes``, or a binary file object. Its output
+matches :func:`~ruopus.decode_ogg_opus` sample for sample:
+
+.. code-block:: python
+
+   with ruopus.OggOpusStreamDecoder("speech.opus") as dec:
+       print(dec.channels, dec.duration, dec.get_tag("title"))
+       while (chunk := dec.read(4800)).shape[0] > 0:   # 100 ms at a time
+           process(chunk)
+
+       dec.seek(48_000)            # jump to one second in
+       second = dec.read(48_000)   # the next second
+
+``read()`` with no argument returns everything left. :attr:`~ruopus.OggOpusStreamDecoder.duration`
+and :meth:`~ruopus.OggOpusStreamDecoder.seek` need a source that can seek: a
+path, ``bytes``, or a seekable file object.
+
+A seek lands on the exact frame. To get there, the decoder restarts 80 ms
+before the target and throws that output away, so the samples after a seek can
+differ very slightly from a decode that started at the beginning. Pass a
+longer ``preroll`` to get closer; one at least as long as the file matches
+exactly.
 
 Saving Decoded Audio
 --------------------

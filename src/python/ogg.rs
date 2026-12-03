@@ -124,7 +124,8 @@ impl From<crate::ogg::OpusHead> for OpusHead {
 /// Returns
 /// -------
 /// bytes
-///     A complete Ogg Opus file.
+///     A complete Ogg Opus file. It decodes back to exactly as many frames as
+///     ``pcm`` holds.
 #[pyfunction]
 #[pyo3(signature = (pcm: "numpy.typing.NDArray[numpy.float32]", channels, bitrate))]
 pub fn encode_ogg_opus<'py>(
@@ -139,10 +140,10 @@ pub fn encode_ogg_opus<'py>(
 }
 
 /// Decode a complete in-memory Ogg Opus file (RFC 7845 §4): pre-skip removal,
-/// end trimming, and the ``OpusHead`` output gain applied.
+/// end trimming, and the ``OpusHead`` output gain applied. Every channel
+/// mapping family is supported.
 ///
-/// Only channel mapping family 0 (mono/stereo) is supported until a
-/// multistream Ogg decoder exists.
+/// To decode a chunk at a time, or to seek, use :class:`OggOpusStreamDecoder`.
 ///
 /// Parameters
 /// ----------
@@ -158,7 +159,7 @@ pub fn encode_ogg_opus<'py>(
 /// Raises
 /// ------
 /// OggError
-///     For a malformed container, a bad packet, or an unsupported mapping.
+///     For a malformed container or a bad packet.
 #[pyfunction]
 #[pyo3(signature = (data) -> "tuple[numpy.typing.NDArray[numpy.float32], OpusHead]")]
 pub fn decode_ogg_opus<'py>(py: Python<'py>, data: &[u8]) -> PyResult<(Bound<'py, PyArray2<f32>>, OpusHead)> {

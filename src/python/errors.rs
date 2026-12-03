@@ -42,9 +42,10 @@ create_exception!(
     ruopus,
     OggError,
     OpusError,
-    "Raised when decoding an Ogg Opus stream fails (bad container, bad packet, \
-     or an unsupported channel-mapping family).\n\n\
-     Corresponds to the Rust `ruopus::OggDecodeError`."
+    "Raised when reading an Ogg Opus stream fails: a bad container, a bad \
+     packet, or a file that ends partway through a page.\n\n\
+     Corresponds to the Rust `ruopus::OggDecodeError` and \
+     `ruopus::ogg::OggStreamError`."
 );
 
 impl From<crate::packet::PacketError> for pyo3::PyErr {

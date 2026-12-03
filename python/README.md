@@ -80,6 +80,19 @@ with open("output.opus", "rb") as f:
 print(f"{head.channel_count}-ch, {decoded_pcm.shape[0] / sr:.2f}s")
 ```
 
+To work a chunk at a time without holding the whole file, use
+`OggOpusStreamEncoder` and `OggOpusStreamDecoder`:
+
+```python
+with ruopus.OggOpusStreamEncoder("output.opus", 2, bitrate=128_000) as enc:
+    for start in range(0, len(pcm), 4800):
+        enc.write(pcm[start:start + 4800])
+
+with ruopus.OggOpusStreamDecoder("output.opus") as dec:
+    dec.seek(48_000)                 # one second in
+    chunk = dec.read(4800)           # (4800, 2) float32
+```
+
 ## Packet Loss and FEC
 
 ```python
