@@ -125,8 +125,8 @@ impl Seek for Source {
 /// The output matches :func:`decode_ogg_opus` sample for sample: pre-skip
 /// removed, the end trimmed to the final granule position, and the
 /// ``OpusHead`` output gain applied. Every channel mapping family is
-/// supported. Output is always 48 kHz ``float32`` shaped
-/// ``(frames, channels)``.
+/// supported. Output is ``float32`` shaped ``(frames, channels)``, at 48 kHz
+/// unless ``sample_rate`` says otherwise.
 ///
 /// Use it as a context manager, or call :meth:`close`, to close a file it
 /// opened from a path.
@@ -137,11 +137,20 @@ impl Seek for Source {
 ///     A path to open, the whole file in memory, or a binary file object with
 ///     ``read(n)``. :meth:`seek` and :attr:`duration` also need the file
 ///     object to be seekable.
+/// sample_rate : int or None, optional
+///     Output rate: 48000 (the default), 24000, 16000, 12000 or 8000.
+///     ``None`` uses the header's ``input_sample_rate`` (the rate the audio
+///     had before encoding) when it is one of those, and 48000 otherwise. A
+///     file this package wrote from PCM at some rate decodes at that rate to
+///     exactly the frames written. Frame counts and positions are in frames
+///     at this rate.
 ///
 /// Raises
 /// ------
 /// OggError
 ///     When the headers are missing or malformed.
+/// ValueError
+///     When ``sample_rate`` is not one of the rates above.
 /// OSError
 ///     When opening or reading fails.
 ///
@@ -203,10 +212,16 @@ fn fill(
 #[pymethods]
 impl OggOpusStreamDecoder {
     #[new]
-    #[pyo3(signature = (source: "str | os.PathLike[str] | bytes | bytearray | memoryview | typing.BinaryIO"))]
-    fn new(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<Self> {
+    #[pyo3(signature = (
+        source: "str | os.PathLike[str] | bytes | bytearray | memoryview | typing.BinaryIO",
+        sample_rate: "int | None" = Some(48_000),
+    ))]
+    fn new(py: Python<'_>, source: &Bound<'_, PyAny>, sample_rate: Option<u32>) -> PyResult<Self> {
         let source = Source::open(source)?;
-        let inner = py.detach(|| crate::ogg::OggOpusStreamDecoder::new(source))?;
+        let inner = py.detach(|| match sample_rate {
+            Some(fs_hz) => crate::ogg::OggOpusStreamDecoder::try_with_rate(source, fs_hz),
+            None => crate::ogg::OggOpusStreamDecoder::at_input_rate(source),
+        })?;
         Ok(Self {
             inner: Some(inner),
             deferred: None,
@@ -219,10 +234,10 @@ impl OggOpusStreamDecoder {
         Ok(self.get_ref()?.channels())
     }
 
-    /// Output sample rate: always 48 000 Hz.
+    /// Output sample rate in Hz.
     #[getter]
-    fn sample_rate(&self) -> u32 {
-        48_000
+    fn sample_rate(&self) -> PyResult<u32> {
+        Ok(self.get_ref()?.sample_rate())
     }
 
     /// The identification header.
@@ -260,14 +275,15 @@ impl OggOpusStreamDecoder {
         Ok(self.get_ref()?.tags().get(tag))
     }
 
-    /// The frame index the next :meth:`read` starts at.
+    /// The frame index, at :attr:`sample_rate`, the next :meth:`read`
+    /// starts at.
     #[getter]
     fn position(&self) -> PyResult<u64> {
         Ok(self.get_ref()?.position())
     }
 
-    /// The length in frames, from the last page's granule position, or
-    /// ``None`` when no audio page has one.
+    /// The length in frames at :attr:`sample_rate`, from the last page's
+    /// granule position, or ``None`` when no audio page has one.
     ///
     /// The first access reads the end of the file.
     ///
@@ -358,7 +374,8 @@ impl OggOpusStreamDecoder {
     /// Parameters
     /// ----------
     /// frame : int
-    ///     Frame index from the start of the audio, at most :attr:`duration`.
+    ///     Frame index from the start of the audio, at :attr:`sample_rate`, at
+    ///     most :attr:`duration`.
     /// preroll : int, optional
     ///     Frames (48 kHz) to decode before ``frame``. Defaults to 3840
     ///     (80 ms).
@@ -400,8 +417,9 @@ impl OggOpusStreamDecoder {
     fn __repr__(&self) -> String {
         match &self.inner {
             Some(d) => format!(
-                "OggOpusStreamDecoder(channels={}, sample_rate=48000, position={})",
+                "OggOpusStreamDecoder(channels={}, sample_rate={}, position={})",
                 d.channels(),
+                d.sample_rate(),
                 d.position()
             ),
             None => "OggOpusStreamDecoder(closed)".to_owned(),

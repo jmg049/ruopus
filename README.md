@@ -78,6 +78,13 @@ while dec.read_frames(&mut buf)? > 0 {
 }
 ```
 
+`OggOpusStreamDecoder::new` decodes at 48 kHz. `try_with_rate` decodes at
+24, 16, 12 or 8 kHz instead, and `at_input_rate` at the rate the header
+records for the original audio. A file written from 16 kHz PCM then comes
+back at 16 kHz with exactly the frames written.
+`ruopus::ogg::decode_ogg_opus_at_rate` does the same for a whole file in
+memory.
+
 `OggOpusStreamEncoder` takes PCM a piece at a time and writes a complete
 Ogg Opus file to any `std::io::Write`. `OggOpusStreamReader` gives packets
 instead of PCM, and `OggOpusStreamWriter` writes packets as pages fill.

@@ -31,4 +31,7 @@ pub use encode::{OggOpusEncodeOptions, OggOpusStreamEncoder};
 pub use opus::{AudioPacket, ChannelMapping, OggOpusError, OggOpusReader, OggOpusWriter, OpusHead, OpusTags};
 pub use page::{CAPTURE_PATTERN, NO_GRANULE, OggError, OggPacket, PacketReader, Page, PageReader, PageWriter};
 #[cfg(feature = "std")]
-pub use stream::{DEFAULT_PREROLL_48K, OggOpusStreamDecoder, OggOpusStreamReader, OggOpusStreamWriter, OggStreamError};
+pub use stream::{
+    DEFAULT_PREROLL_48K, OggOpusStreamDecoder, OggOpusStreamReader, OggOpusStreamWriter, OggStreamError,
+    decode_ogg_opus_at_rate,
+};

@@ -157,22 +157,48 @@ pub fn encode_ogg_opus<'py>(
 /// ----------
 /// data : bytes
 ///     A complete Ogg Opus file.
+/// sample_rate : int or None, optional
+///     Output rate: 48000 (the default), 24000, 16000, 12000 or 8000.
+///     ``None`` uses the header's ``input_sample_rate`` (the rate the audio
+///     had before encoding) when it is one of those, and 48000 otherwise. A
+///     file this package wrote from PCM at some rate decodes at that rate to
+///     exactly the frames written.
 ///
 /// Returns
 /// -------
 /// tuple[numpy.ndarray, OpusHead]
-///     Interleaved 48 kHz ``float32`` PCM shaped ``(frames, channels)`` and the
-///     parsed identification header.
+///     Interleaved ``float32`` PCM at ``sample_rate``, shaped
+///     ``(frames, channels)``, and the parsed identification header.
 ///
 /// Raises
 /// ------
 /// OggError
 ///     For a malformed container or a bad packet.
+/// ValueError
+///     When ``sample_rate`` is not one of the rates above.
 #[pyfunction]
-#[pyo3(signature = (data) -> "tuple[numpy.typing.NDArray[numpy.float32], OpusHead]")]
-pub fn decode_ogg_opus<'py>(py: Python<'py>, data: &[u8]) -> PyResult<(Bound<'py, PyArray2<f32>>, OpusHead)> {
+#[pyo3(signature = (data, sample_rate = Some(48_000)) -> "tuple[numpy.typing.NDArray[numpy.float32], OpusHead]")]
+pub fn decode_ogg_opus<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    sample_rate: Option<u32>,
+) -> PyResult<(Bound<'py, PyArray2<f32>>, OpusHead)> {
     let owned = data.to_vec();
-    let (pcm, head) = py.detach(|| crate::decoder::decode_ogg_opus(&owned))?;
+    let (pcm, head) = match sample_rate {
+        // The whole-buffer decoder is the 48 kHz path everyone else uses.
+        Some(48_000) => py.detach(|| crate::decoder::decode_ogg_opus(&owned))?,
+        _ => py.detach(|| {
+            let fs_hz = match sample_rate {
+                Some(fs_hz) => fs_hz,
+                None => crate::ogg::OggOpusReader::new(&owned)
+                    .map(|r| r.head().input_sample_rate)
+                    .ok()
+                    .filter(|&r| crate::decoder::is_opus_rate(r))
+                    .unwrap_or(48_000),
+            };
+            crate::ogg::decode_ogg_opus_at_rate(&owned, fs_hz)
+        })?,
+    };
     let channels = head.channel_count as usize;
     let arr = interleaved_f32_to_numpy(py, pcm, channels)?;
     Ok((arr, OpusHead::from(head)))

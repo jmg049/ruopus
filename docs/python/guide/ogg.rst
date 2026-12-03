@@ -161,6 +161,20 @@ matches :func:`~ruopus.decode_ogg_opus` sample for sample:
        dec.seek(48_000)            # jump to one second in
        second = dec.read(48_000)   # the next second
 
+Output is 48 kHz by default. Pass ``sample_rate`` to decode at 24000, 16000,
+12000 or 8000 instead, or ``sample_rate=None`` for the rate the header records
+for the original audio. A file written from 16 kHz PCM then comes back at
+16 kHz, with exactly the frames written. Frame counts, positions and seeks
+are then in frames at that rate. :func:`~ruopus.decode_ogg_opus` takes the
+same ``sample_rate``:
+
+.. code-block:: python
+
+   with ruopus.OggOpusStreamDecoder("speech.opus", sample_rate=None) as dec:
+       print(dec.sample_rate)      # e.g. 16000 for a file made from 16 kHz audio
+
+   pcm, head = ruopus.decode_ogg_opus(data, sample_rate=16000)
+
 ``read()`` with no argument returns everything left. :attr:`~ruopus.OggOpusStreamDecoder.duration`
 and :meth:`~ruopus.OggOpusStreamDecoder.seek` need a source that can seek: a
 path, ``bytes``, or a seekable file object.

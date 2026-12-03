@@ -208,9 +208,15 @@ returned PCM is ready to play or save as-is. \code{OpusHead} exposes every
 identification-header field (\code{version}, \code{channel\_count},
   \code{pre\_skip}, \code{input\_sample\_rate}, \code{output\_gain\_q8}, and the
 channel-mapping fields for non-family-0 streams) and round-trips back to bytes
-via \code{to\_bytes()}. Only channel-mapping family 0 (mono/stereo) is
-supported by \code{decode\_ogg\_opus}; surround files need the multistream
-decoder (\cref{subsec:python_multistream}).
+via \code{to\_bytes()}. \code{decode\_ogg\_opus} decodes every channel
+mapping family, surround included.
+
+Output is 48~kHz unless you pass \code{sample\_rate}: 24000, 16000, 12000
+or 8000, or \code{None} for the rate the header records for the original
+audio. A file written from 16~kHz PCM then comes back at 16~kHz with exactly
+the frames written. \code{OggOpusStreamDecoder} takes the same
+\code{sample\_rate}, and then counts frames, positions and seeks at that
+rate.
 
 \needspace{8\baselineskip}
 \subsection{Packet Loss and Forward Error Correction}\label{subsec:python_fec}

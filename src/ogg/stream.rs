@@ -645,14 +645,21 @@ impl<R: Read + Seek> OggOpusStreamReader<R> {
 
 // ---- PCM decoder -------------------------------------------------------------
 
-/// Decodes an Ogg Opus stream from any [`Read`] to interleaved 48 kHz `f32`,
-/// one packet at a time.
+/// Decodes an Ogg Opus stream from any [`Read`] to interleaved `f32`, one
+/// packet at a time, at 48 kHz or at another Opus rate.
 ///
 /// The output is the same, sample for sample, as
 /// [`decode_ogg_opus`](crate::decode_ogg_opus) on the whole file: pre-skip
 /// removed, the end trimmed to the final granule position, and the
 /// `OpusHead` output gain applied. All channel mapping families are
 /// supported.
+///
+/// [`new`](Self::new) decodes at 48 kHz. [`try_with_rate`](Self::try_with_rate)
+/// decodes at 24, 16, 12 or 8 kHz instead, and
+/// [`at_input_rate`](Self::at_input_rate) at the rate the header says the
+/// audio had before it was encoded. Frame counts and positions are then in
+/// frames at that rate. A file this crate's encoder wrote from PCM at
+/// `fs_hz` decodes at `fs_hz` to exactly the frames written.
 ///
 /// With `R: Read + Seek`, [`duration`](Self::duration) and
 /// [`seek`](Self::seek) are also available.
@@ -663,20 +670,28 @@ pub struct OggOpusStreamDecoder<R> {
     reader: OggOpusStreamReader<R>,
     decoder: OggChannelDecoder,
     channels: usize,
+    /// The output rate in Hz.
+    sample_rate: u32,
+    /// 48 kHz over the output rate: the stream's positions (granules,
+    /// pre-skip) are in 48 kHz samples, and one output frame is this many.
+    ds: u64,
     gain: Option<f32>,
     /// Decoded, trimmed PCM not yet returned.
     pending: Vec<f32>,
     /// Index in `pending` of the next sample to return.
     pending_pos: usize,
-    /// Decoded-sample index (48 kHz frames since the stream start, pre-skip
-    /// included) of the next frame the decoder produces.
+    /// Decoded-sample index (48 kHz samples since the stream start, pre-skip
+    /// included) of the next frame the decoder produces. Always a whole
+    /// number of output frames.
     decoded_pos: u64,
-    /// Decoded frames before this index are dropped (pre-skip, or the
-    /// pre-roll before a seek target).
+    /// Decoded frames before this index (in 48 kHz samples) are dropped
+    /// (pre-skip, or the pre-roll before a seek target).
     skip_until: u64,
-    /// Decoded frames from this index on are dropped (end trimming).
+    /// Decoded frames from this index (in 48 kHz samples) on are dropped
+    /// (end trimming).
     limit: Option<u64>,
-    /// PCM frame index of the next frame `read_frames` returns.
+    /// PCM frame index, at the output rate, of the next frame `read_frames`
+    /// returns.
     next_frame: u64,
     /// An error met after some frames were returned, kept for the next call.
     deferred: Option<OggStreamError>,
@@ -696,16 +711,57 @@ impl<R> core::fmt::Debug for OggOpusStreamDecoder<R> {
 }
 
 impl<R: Read> OggOpusStreamDecoder<R> {
-    /// Reads the stream headers and sets up a decoder.
+    /// Reads the stream headers and sets up a decoder with output at
+    /// 48 kHz.
     ///
     /// # Errors
     ///
     /// As [`OggOpusStreamReader::new`].
     pub fn new(reader: R) -> Result<Self, OggStreamError> {
+        Self::from_reader(OggOpusStreamReader::new(reader)?, 48_000)
+    }
+
+    /// Reads the stream headers and sets up a decoder with output at
+    /// `fs_hz`: 48, 24, 16, 12 or 8 kHz.
+    ///
+    /// # Errors
+    ///
+    /// [`OggStreamError::InvalidInput`] for any other rate; otherwise as
+    /// [`OggOpusStreamReader::new`].
+    pub fn try_with_rate(reader: R, fs_hz: u32) -> Result<Self, OggStreamError> {
+        if !crate::decoder::is_opus_rate(fs_hz) {
+            return Err(OggStreamError::InvalidInput(
+                "output sample rate must be 48000, 24000, 16000, 12000 or 8000 Hz",
+            ));
+        }
+        Self::from_reader(OggOpusStreamReader::new(reader)?, fs_hz)
+    }
+
+    /// Reads the stream headers and sets up a decoder with output at the
+    /// header's `input_sample_rate`, the rate of the audio before encoding,
+    /// when that is 24, 16, 12 or 8 kHz; otherwise at 48 kHz (an Opus
+    /// decoder cannot produce other rates, and 0 means the rate is unknown).
+    ///
+    /// # Errors
+    ///
+    /// As [`OggOpusStreamReader::new`].
+    pub fn at_input_rate(reader: R) -> Result<Self, OggStreamError> {
         let reader = OggOpusStreamReader::new(reader)?;
+        let rate = reader.head().input_sample_rate;
+        let fs_hz = if crate::decoder::is_opus_rate(rate) {
+            rate
+        } else {
+            48_000
+        };
+        Self::from_reader(reader, fs_hz)
+    }
+
+    /// A decoder at `fs_hz` (one of the Opus rates) over `reader`, whose
+    /// headers are already read.
+    fn from_reader(reader: OggOpusStreamReader<R>, fs_hz: u32) -> Result<Self, OggStreamError> {
         let head = reader.head();
-        let decoder =
-            OggChannelDecoder::try_new(head).map_err(|_| OggStreamError::InvalidInput("unsupported channel layout"))?;
+        let decoder = OggChannelDecoder::try_with_rate(head, fs_hz)
+            .map_err(|_| OggStreamError::InvalidInput("unsupported output sample rate or channel layout"))?;
         let channels = usize::from(head.channel_count);
         let gain = output_gain(head);
         let skip_until = u64::from(head.pre_skip);
@@ -713,6 +769,8 @@ impl<R: Read> OggOpusStreamDecoder<R> {
             reader,
             decoder,
             channels,
+            sample_rate: fs_hz,
+            ds: u64::from(48_000 / fs_hz),
             gain,
             pending: Vec::new(),
             pending_pos: 0,
@@ -744,14 +802,21 @@ impl<R: Read> OggOpusStreamDecoder<R> {
         self.channels
     }
 
-    /// The output sample rate: always 48 000 Hz.
+    /// The output sample rate in Hz: 48 000 unless the decoder was made
+    /// with [`try_with_rate`](Self::try_with_rate) or
+    /// [`at_input_rate`](Self::at_input_rate).
     #[must_use]
     pub const fn sample_rate(&self) -> u32 {
-        48_000
+        self.sample_rate
     }
 
-    /// The PCM frame index of the next frame [`read_frames`](Self::read_frames)
-    /// returns.
+    /// `pos` (48 kHz samples) in output frames, rounded to the nearest.
+    const fn to_output(&self, pos: u64) -> u64 {
+        pos.saturating_add(self.ds / 2) / self.ds
+    }
+
+    /// The PCM frame index, at the output rate, of the next frame
+    /// [`read_frames`](Self::read_frames) returns.
     #[must_use]
     pub const fn position(&self) -> u64 {
         self.next_frame
@@ -824,7 +889,8 @@ impl<R: Read> OggOpusStreamDecoder<R> {
             return Ok(false);
         };
         let pcm = self.decoder.decode_packet(&pkt.data).map_err(OggStreamError::Packet)?;
-        let n = (pcm.len() / self.channels) as u64;
+        // The packet's length in 48 kHz samples.
+        let n = (pcm.len() / self.channels) as u64 * self.ds;
 
         // The last packet's granule position marks the end of the stream
         // (RFC 7845 §4.4).
@@ -837,8 +903,12 @@ impl<R: Read> OggOpusStreamDecoder<R> {
         let begin = self.decoded_pos.max(self.skip_until);
         let end = self.decoded_pos.saturating_add(n).min(self.limit.unwrap_or(u64::MAX));
         if end > begin {
-            let a = (begin - self.decoded_pos) as usize * self.channels;
-            let b = (end - self.decoded_pos) as usize * self.channels;
+            // `decoded_pos` is a whole number of output frames, so the cut
+            // points round the same way in every packet.
+            let first = self.to_output(self.decoded_pos);
+            let frames = pcm.len() / self.channels;
+            let a = ((self.to_output(begin) - first) as usize).min(frames) * self.channels;
+            let b = ((self.to_output(end) - first) as usize).min(frames) * self.channels;
             if self.pending_pos == self.pending.len() {
                 self.pending.clear();
                 self.pending_pos = 0;
@@ -857,8 +927,8 @@ impl<R: Read> OggOpusStreamDecoder<R> {
 }
 
 impl<R: Read + Seek> OggOpusStreamDecoder<R> {
-    /// The stream's length in PCM frames, from the last page's granule
-    /// position; `None` when no audio page has one.
+    /// The stream's length in PCM frames at the output rate, from the last
+    /// page's granule position; `None` when no audio page has one.
     ///
     /// The first call reads the end of the file; later calls return the
     /// cached value.
@@ -872,15 +942,16 @@ impl<R: Read + Seek> OggOpusStreamDecoder<R> {
         }
         let start = self.reader.start_granule;
         let pre_skip = u64::from(self.reader.head.pre_skip);
-        let d = self
-            .reader
-            .last_granule()?
-            .map(|g| g.saturating_sub(start).saturating_sub(pre_skip));
+        let d = self.reader.last_granule()?.map(|g| {
+            self.to_output(g.saturating_sub(start))
+                .saturating_sub(self.to_output(pre_skip))
+        });
         self.duration = Some(d);
         Ok(d)
     }
 
-    /// Moves to PCM frame `frame` with the default 80 ms of decoder pre-roll
+    /// Moves to PCM frame `frame` (at the output rate) with the default 80 ms
+    /// of decoder pre-roll
     /// ([`DEFAULT_PREROLL_48K`]).
     ///
     /// After a seek the decoder starts fresh at a page boundary at least the
@@ -914,8 +985,10 @@ impl<R: Read + Seek> OggOpusStreamDecoder<R> {
             });
         }
         let start = self.reader.start_granule;
-        // Decoded-sample index of the first frame to return.
-        let target = frame.saturating_add(u64::from(self.reader.head.pre_skip));
+        // Decoded-sample index (48 kHz) of the first frame to return: a whole
+        // number of output frames, so it lands on output frame `frame`.
+        let pre_skip = self.to_output(u64::from(self.reader.head.pre_skip));
+        let target = pre_skip.saturating_add(frame).saturating_mul(self.ds);
         let resume = match target.checked_sub(preroll) {
             Some(t) if t > 0 => self.reader.seek_granule(t.saturating_add(start))?.saturating_sub(start),
             _ => {
@@ -931,8 +1004,8 @@ impl<R: Read + Seek> OggOpusStreamDecoder<R> {
         } else {
             resume
         };
-        self.decoder = OggChannelDecoder::try_new(&self.reader.head)
-            .map_err(|_| OggStreamError::InvalidInput("unsupported channel layout"))?;
+        self.decoder = OggChannelDecoder::try_with_rate(&self.reader.head, self.sample_rate)
+            .map_err(|_| OggStreamError::InvalidInput("unsupported output sample rate or channel layout"))?;
         self.pending.clear();
         self.pending_pos = 0;
         self.decoded_pos = resume;
@@ -943,6 +1016,33 @@ impl<R: Read + Seek> OggOpusStreamDecoder<R> {
         self.done = false;
         Ok(())
     }
+}
+
+/// Decodes a whole in-memory Ogg Opus file at `fs_hz` (48, 24, 16, 12 or
+/// 8 kHz): the same as [`decode_ogg_opus`](crate::decode_ogg_opus), which
+/// always decodes at 48 kHz, but at the rate you choose. Pass the header's
+/// `input_sample_rate` to get the rate the audio was encoded from; a file
+/// this crate's encoder wrote from PCM at `fs_hz` then decodes to exactly
+/// the frames written. Returns interleaved `f32` and the header.
+///
+/// # Errors
+///
+/// [`OggStreamError::InvalidInput`] for any other rate;
+/// [`OggStreamError::Container`] or [`OggStreamError::Truncated`] for a
+/// malformed file; [`OggStreamError::Packet`] for a malformed audio packet.
+pub fn decode_ogg_opus_at_rate(data: &[u8], fs_hz: u32) -> Result<(Vec<f32>, OpusHead), OggStreamError> {
+    let mut decoder = OggOpusStreamDecoder::try_with_rate(data, fs_hz)?;
+    let channels = decoder.channels();
+    let mut pcm = Vec::new();
+    let mut chunk = vec![0.0f32; 4096 * channels];
+    loop {
+        let n = decoder.read_frames(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        pcm.extend_from_slice(&chunk[..n * channels]);
+    }
+    Ok((pcm, decoder.head().clone()))
 }
 
 // ---- Writer ------------------------------------------------------------------

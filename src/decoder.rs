@@ -684,7 +684,8 @@ pub fn decode_ogg_opus(data: &[u8]) -> Result<(Vec<f32>, crate::ogg::OpusHead), 
     let head = reader.head().clone();
     let channels = usize::from(head.channel_count);
 
-    let mut decoder = OggChannelDecoder::try_new(&head).map_err(|_| OggDecodeError::UnsupportedMapping)?;
+    let mut decoder =
+        OggChannelDecoder::try_with_rate(&head, 48_000).map_err(|_| OggDecodeError::UnsupportedMapping)?;
 
     let mut pcm: Vec<f32> = Vec::new();
     let mut final_granule = 0u64;
@@ -718,11 +719,12 @@ pub(crate) enum OggChannelDecoder {
 }
 
 impl OggChannelDecoder {
-    /// A fresh 48 kHz decoder for the stream `head` describes.
-    pub(crate) fn try_new(head: &crate::ogg::OpusHead) -> Result<Self, ConfigError> {
+    /// A fresh decoder for the stream `head` describes, with output at
+    /// `fs_hz`: 48, 24, 16, 12 or 8 kHz.
+    pub(crate) fn try_with_rate(head: &crate::ogg::OpusHead, fs_hz: u32) -> Result<Self, ConfigError> {
         Ok(match &head.channel_mapping {
             crate::ogg::ChannelMapping::Family0 => Self::Single(alloc::boxed::Box::new(OpusDecoder::try_with_rate(
-                48_000,
+                fs_hz,
                 usize::from(head.channel_count),
             )?)),
             crate::ogg::ChannelMapping::Table {
@@ -731,7 +733,7 @@ impl OggChannelDecoder {
                 mapping,
                 ..
             } => Self::Multi(crate::multistream::MultistreamDecoder::try_with_rate(
-                48_000,
+                fs_hz,
                 usize::from(*stream_count),
                 usize::from(*coupled_count),
                 mapping,
@@ -739,7 +741,7 @@ impl OggChannelDecoder {
         })
     }
 
-    /// Decodes one packet to interleaved 48 kHz f32.
+    /// Decodes one packet to interleaved f32 at the output rate.
     pub(crate) fn decode_packet(&mut self, data: &[u8]) -> Result<Vec<f32>, PacketError> {
         match self {
             Self::Single(d) => d.decode_packet(data),

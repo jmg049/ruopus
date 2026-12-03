@@ -314,3 +314,46 @@ def test_encoder_left_by_an_exception_is_not_finished():
     assert enc.finished
     # Without finish, the buffered frames and the last page are never written.
     assert OggOpusStreamDecoder(buf.getvalue()).read().shape[0] < 2000
+
+
+def _low_rate_file(rate: int, frames: int) -> bytes:
+    t = np.arange(frames) / rate
+    pcm = (0.3 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32).reshape(-1, 1)
+    out = io.BytesIO()
+    with OggOpusStreamEncoder(out, 1, input_sample_rate=rate) as enc:
+        enc.write(pcm)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("rate", [8000, 12000, 16000, 24000])
+def test_decoder_at_the_input_rate_returns_the_frames_written(rate):
+    frames = rate + 77
+    data = _low_rate_file(rate, frames)
+    with OggOpusStreamDecoder(data, sample_rate=None) as dec:
+        assert dec.sample_rate == rate
+        assert dec.duration == frames
+        out = dec.read()
+        assert out.shape == (frames, 1)
+        assert dec.position == frames
+        dec.seek(rate // 2)
+        assert dec.position == rate // 2
+    with OggOpusStreamDecoder(data, sample_rate=rate) as dec:
+        assert dec.sample_rate == rate
+        np.testing.assert_array_equal(dec.read(), out)
+    pcm, head = decode_ogg_opus(data, sample_rate=None)
+    assert head.input_sample_rate == rate
+    np.testing.assert_array_equal(pcm, out)
+    # The default stays 48 kHz.
+    pcm48, _ = decode_ogg_opus(data)
+    assert pcm48.shape[0] == frames * (48000 // rate)
+    with OggOpusStreamDecoder(data) as dec:
+        assert dec.sample_rate == 48000
+
+
+def test_decoder_rejects_other_output_rates():
+    _, data = _file()
+    for rate in (0, 44100, 96000):
+        with pytest.raises(ValueError):
+            OggOpusStreamDecoder(data, sample_rate=rate)
+        with pytest.raises(ValueError):
+            decode_ogg_opus(data, sample_rate=rate)
