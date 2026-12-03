@@ -97,3 +97,27 @@ def test_ogg_roundtrip_and_head():
     assert head.mapping_family == 0
     assert head.stream_count is None and head.channel_mapping is None
     assert isinstance(head.to_bytes(), bytes)
+
+
+@pytest.mark.parametrize("rate", [8000, 12000, 16000, 24000])
+def test_encoder_takes_low_rate_input(rate):
+    enc = OpusEncoder(1, sample_rate=rate, bitrate=32000)
+    assert enc.sample_rate == rate
+    # The bandwidth is capped at what the rate carries.
+    enc.bandwidth = Bandwidth.FullBand
+    assert enc.bandwidth != Bandwidth.FullBand
+    dec = OpusDecoder(1, sample_rate=rate)
+    frame = rate // 50  # 20 ms
+    t = np.arange(frame * 10) / rate
+    pcm = (0.2 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32).reshape(-1, 1)
+    for i in range(10):
+        out = dec.decode_packet(enc.encode_auto(pcm[i * frame : (i + 1) * frame]))
+        # A decoder at the same rate returns exactly one frame.
+        assert out.shape == (frame, 1)
+        assert enc.final_range == dec.final_range
+
+
+def test_encoder_rejects_other_rates():
+    for rate in [0, 11025, 44100]:
+        with pytest.raises(ValueError):
+            OpusEncoder(1, sample_rate=rate)

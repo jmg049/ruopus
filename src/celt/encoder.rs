@@ -102,6 +102,11 @@ pub struct CeltEncoder {
     /// encode path does not reallocate and re-zero them every frame. Both are
     /// fully overwritten before use, so they carry no state between frames.
     scratch_inputs: Vec<f32>,
+    /// 48 kHz over the input rate: 1, 2, 3, 4 or 6. The input is upsampled
+    /// by putting `upsample - 1` zeros after each sample; the MDCT bins above
+    /// the input's Nyquist frequency are then cleared, which removes the
+    /// spectral images, and the rest are scaled by `upsample`.
+    upsample: usize,
     scratch_freq: Vec<f32>,
     /// Reused per-channel pre-filter history+frame buffers (`pre`).
     scratch_pre: [Vec<f32>; 2],
@@ -162,6 +167,7 @@ impl CeltEncoder {
             final_range: 0,
             mdct: MdctLookup::new(1920),
             scratch_inputs: Vec::new(),
+            upsample: 1,
             scratch_freq: Vec::new(),
             scratch_pre: [Vec::new(), Vec::new()],
             complexity: 10,
@@ -171,6 +177,13 @@ impl CeltEncoder {
     /// Sets the encode complexity 0-10 (clamped), gating the analysis stages.
     pub const fn set_complexity(&mut self, complexity: u8) {
         self.complexity = if complexity > 10 { 10 } else { complexity };
+    }
+
+    /// Takes PCM at `48 kHz / upsample` (`upsample` is 1, 2, 3, 4 or 6):
+    /// frames are then `120 / upsample` to `960 / upsample` samples per
+    /// channel. Call before the first frame.
+    pub(crate) const fn set_upsample(&mut self, upsample: usize) {
+        self.upsample = upsample;
     }
 
     /// Encodes one fullband frame of `pcm` (interleaved f32 in `[-1, 1]`;
@@ -239,7 +252,7 @@ impl CeltEncoder {
         if !(2..=1275).contains(&nb_bytes) {
             return Err(EncodeError::InvalidBudget);
         }
-        let n = pcm.len() / channels;
+        let n = pcm.len() / channels * self.upsample;
         (0..=3)
             .find(|&lm| SHORT_MDCT_SIZE << lm == n)
             .ok_or(EncodeError::InvalidFrameSize)
@@ -266,7 +279,8 @@ impl CeltEncoder {
         vbr: bool,
     ) -> Result<(), EncodeError> {
         let channels = self.channels;
-        let n = pcm.len() / channels;
+        let up = self.upsample;
+        let n = pcm.len() / channels * up;
         let m = 1usize << lm;
 
         let total_bits = (nb_bytes * 8) as u32;
@@ -282,10 +296,23 @@ impl CeltEncoder {
             let input = &mut inputs[c * in_len..(c + 1) * in_len];
             input[..OVERLAP].copy_from_slice(&self.in_mem[c]);
             let mut mem = self.preemph_mem[c];
-            for (dst, &s) in input[OVERLAP..].iter_mut().zip(pcm.iter().skip(c).step_by(channels)) {
-                let s = s * 32768.0;
-                *dst = s - mem;
-                mem = PREEMPH_COEF * s;
+            if up == 1 {
+                for (dst, &s) in input[OVERLAP..].iter_mut().zip(pcm.iter().skip(c).step_by(channels)) {
+                    let s = s * 32768.0;
+                    *dst = s - mem;
+                    mem = PREEMPH_COEF * s;
+                }
+            } else {
+                // Each input sample followed by `up - 1` zeros, pre-emphasised.
+                for (dst, i) in input[OVERLAP..].iter_mut().zip(0..n) {
+                    let s = if i % up == 0 {
+                        pcm[(i / up) * channels + c] * 32768.0
+                    } else {
+                        0.0
+                    };
+                    *dst = s - mem;
+                    mem = PREEMPH_COEF * s;
+                }
             }
             self.preemph_mem[c] = mem;
         }
@@ -335,9 +362,11 @@ impl CeltEncoder {
                         m,
                     );
                 }
+                upsample_bins(&mut freq, up);
                 // Second long-block MDCT for `band_log_e2`.
                 let mut freq2 = vec![0.0f32; n];
                 self.mdct.forward(input, &mut freq2, &WINDOW120, OVERLAP, 3 - lm, 1);
+                upsample_bins(&mut freq2, up);
                 for i in 0..end {
                     let lo = m * EBANDS[i] as usize;
                     let hi = m * EBANDS[i + 1] as usize;
@@ -346,6 +375,7 @@ impl CeltEncoder {
                 }
             } else {
                 self.mdct.forward(input, &mut freq, &WINDOW120, OVERLAP, 3 - lm, 1);
+                upsample_bins(&mut freq, up);
             }
 
             let xc = &mut x[c * n..(c + 1) * n];
@@ -1022,6 +1052,23 @@ impl CeltEncoder {
 /// per channel). Returns `(is_transient, tf_estimate, tf_chan)`: the
 /// transient flag, an arbitrary VBR/trim metric, and the channel with the
 /// strongest transient (the one `tf_analysis` examines).
+/// For input upsampled by `up` with zeros: scales the bins below the input's
+/// Nyquist frequency by `up` (the zeros cost that much level) and clears the
+/// bins above it, which hold only images of the lower band. With short
+/// blocks the bins are interleaved, so the same cut applies. Does nothing
+/// when `up` is 1.
+fn upsample_bins(freq: &mut [f32], up: usize) {
+    if up == 1 {
+        return;
+    }
+    let bound = freq.len() / up;
+    let (low, high) = freq.split_at_mut(bound);
+    for v in low {
+        *v *= up as f32;
+    }
+    high.fill(0.0);
+}
+
 fn transient_analysis(inputs: &[f32], len: usize, channels: usize) -> (bool, f32, usize) {
     /// `inv_table`: 6*64/x, trained on real data to minimise average error.
     const INV_TABLE: [u8; 128] = [

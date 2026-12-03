@@ -85,6 +85,25 @@ Per-Method Valid Frame Sizes
 
 Passing an invalid frame size raises :exc:`~ruopus.EncodeError`.
 
+Lower input rates
+-----------------
+
+An encoder made with ``sample_rate=8000``, ``12000``, ``16000`` or ``24000``
+counts frames at that rate: a 20 ms frame is ``sample_rate // 50`` frames.
+The input is coded at its own rate, and the audio bandwidth is capped at what
+the rate can carry (narrowband at 8 kHz up to super-wideband at 24 kHz).
+
+.. code-block:: python
+
+   import numpy as np
+   import ruopus
+
+   enc = ruopus.OpusEncoder(1, sample_rate=16_000, bitrate=24_000)
+   dec = ruopus.OpusDecoder(1, sample_rate=16_000)
+   frame = np.zeros((320, 1), dtype=np.float32)   # 20 ms at 16 kHz
+   out = dec.decode_packet(enc.encode_auto(frame))
+   assert out.shape == (320, 1)
+
 Samples vs Duration
 -------------------
 

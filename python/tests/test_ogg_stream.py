@@ -254,7 +254,7 @@ def test_encoder_options_round_trip():
         tags={"TITLE": "Streamed", "ARTIST": "ruopus"},
         vendor="test vendor",
         serial=1234,
-        input_sample_rate=44100,
+        input_sample_rate=24000,
     )
     assert enc.head.pre_skip == 69
     enc.write(pcm)
@@ -264,16 +264,34 @@ def test_encoder_options_round_trip():
     assert dec.tags == [("TITLE", "Streamed"), ("ARTIST", "ruopus")]
     assert dec.get_tag("title") == "Streamed"
     assert dec.get_tag("missing") is None
-    assert dec.head.input_sample_rate == 44100
-    assert dec.read().shape == (10000, 1)
+    assert dec.head.input_sample_rate == 24000
+    # 24 kHz input decodes at 48 kHz to twice the frames.
+    assert dec.read().shape == (20000, 1)
 
     enc = OggOpusStreamEncoder(None, 1, tags=[("A", "1"), ("A", "2")])
     assert OggOpusStreamDecoder(enc.finish()).tags == [("A", "1"), ("A", "2")]
 
 
+@pytest.mark.parametrize("rate", [8000, 12000, 16000, 24000])
+def test_encoder_codes_low_rate_input(rate):
+    frames = rate + 77
+    t = np.arange(frames) / rate
+    pcm = (0.2 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32).reshape(-1, 1)
+    enc = OggOpusStreamEncoder(None, 1, input_sample_rate=rate)
+    enc.write(pcm)
+    assert enc.frames_written == frames
+    data = enc.finish()
+    dec = OggOpusStreamDecoder(data)
+    assert dec.head.input_sample_rate == rate
+    # The decoder runs at 48 kHz: the same length, in 48 kHz frames.
+    assert dec.read().shape == (frames * (48000 // rate), 1)
+
+
 def test_encoder_rejects_bad_input():
     with pytest.raises(ValueError):
         OggOpusStreamEncoder(None, 3)
+    with pytest.raises(ValueError):
+        OggOpusStreamEncoder(None, 2, input_sample_rate=44100)
     enc = OggOpusStreamEncoder(None, 2)
     with pytest.raises(ValueError):
         enc.write(np.zeros((10, 1), dtype=np.float32))

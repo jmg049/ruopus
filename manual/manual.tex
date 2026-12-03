@@ -1943,7 +1943,7 @@ encoder:
 let celt_floor = (celt_end - 17) * 3 + 3;          // min bytes for the high band
 let silk_cap = nb_bytes.saturating_sub(celt_floor).max(8);
 let mut enc = RangeEncoder::new(nb_bytes);
-silk.encode_into(&mut enc, &internal, Some((silk_cap * 8) as i32));  // capped
+silk.try_encode_into(&mut enc, &internal, Some((silk_cap * 8) as i32))?;  // capped
 self.celt.encode_hybrid_into(&mut enc, pcm, nb_bytes, celt_end);     // fills rest
 \end{lstlisting}
 
@@ -2050,6 +2050,29 @@ at moderate rates, and CELT otherwise. Ahead of every mode, the input passes
 through a 3~Hz one-pole high-pass that removes DC and sub-audible rumble before
 coding, with its state carried across frames so the filter does not restart each
 frame.
+
+\subsection{Input at Lower Sample Rates}\label{subsec:low_rate_input}
+
+The encoder also takes PCM at 8, 12, 16 and 24~kHz, as the reference encoder
+does. The input is never resampled to 48~kHz first. Instead:
+\begin{itemize}
+  \item The audio bandwidth is capped at what the input rate can carry:
+        narrowband at 8~kHz, mediumband at 12~kHz, wideband at 16~kHz and
+        super-wideband at 24~kHz. Hybrid needs super-wideband, so below
+        24~kHz each frame is SILK or CELT.
+  \item SILK resamples the input straight to its 8, 12 or 16~kHz internal
+        rate with the reference encoder's resampler, whose built-in delays
+        keep the decoded SILK signal lined up the same way at every input
+        rate.
+  \item CELT treats the input as 48~kHz audio by putting zeros between the
+        samples. That copies the spectrum above the input's Nyquist
+        frequency, so after the MDCT the encoder clears those bins and
+        scales the rest up to make up for the zeros. The CELT delay stays
+        120 samples at 48~kHz.
+\end{itemize}
+Frame sizes are counted at the input rate (a 20~ms frame is 320 samples at
+16~kHz), but pre-skip and granule positions stay in 48~kHz samples, as
+RFC~7845 requires.
 
 \section{Ogg Encapsulation}\label{sec:ogg}
 

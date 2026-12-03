@@ -108,7 +108,7 @@ continuous:
 
    def process_stream(pcm_44k: np.ndarray) -> np.ndarray:
        """Resample, encode, and decode a stereo 44.1 kHz recording."""
-       # ruopus always works at 48 kHz; resample externally if needed
+       # The encoder takes 8, 12, 16, 24 or 48 kHz; resample 44.1 kHz first
        pcm = pcm_44k.astype(np.float32)
        packets, decoded = [], []
        for start in range(0, len(pcm) - FRAME, FRAME):

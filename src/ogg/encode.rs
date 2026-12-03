@@ -8,8 +8,8 @@ use super::opus::{OpusHead, OpusTags};
 use super::stream::{OggOpusStreamWriter, OggStreamError};
 use crate::{Bandwidth, OpusEncoder};
 
-/// Samples per channel in each packet: 20 ms at 48 kHz.
-const FRAME: usize = 960;
+/// Packet length in 48 kHz samples: 20 ms.
+const FRAME_48K: u64 = 960;
 
 /// Settings for [`OggOpusStreamEncoder`].
 ///
@@ -31,8 +31,12 @@ pub struct OggOpusEncodeOptions {
     pub tags: OpusTags,
     /// Serial number of the Ogg logical bitstream.
     pub serial: u32,
-    /// Sample rate of the original audio in Hz, written to `OpusHead` as
-    /// metadata only. The PCM given to the encoder is always 48 kHz.
+    /// Sample rate of the PCM given to the encoder, in Hz: 48 000, 24 000,
+    /// 16 000, 12 000 or 8 000. It is also written to `OpusHead`. Below
+    /// 48 kHz the input is coded at its own rate, with the audio bandwidth
+    /// capped at what that rate can carry (see
+    /// [`OpusEncoder::try_with_rate`]). Pre-skip and granule positions are in
+    /// 48 kHz samples whatever the input rate, as RFC 7845 requires.
     pub input_sample_rate: u32,
 }
 
@@ -52,15 +56,33 @@ impl Default for OggOpusEncodeOptions {
     }
 }
 
-/// The pre-skip for the mode fullband [`OpusEncoder::encode_auto`] picks at
-/// `bitrate`: the CELT window overlap (120 samples) above 40 kb/s, the hybrid
-/// delay (69 samples) at or below it.
-pub(crate) const fn pre_skip_for_bitrate(bitrate: u32) -> u16 {
-    if bitrate > 40_000 { 120 } else { 69 }
+/// The pre-skip, in 48 kHz samples, for the mode [`OpusEncoder::encode_auto`]
+/// picks at `bitrate` for input at `fs_hz` with the widest bandwidth that rate
+/// carries.
+///
+/// At 24 and 48 kHz the encoder codes hybrid at or below 40 kb/s (pre-skip
+/// 69) and CELT above (120, the CELT window overlap). At 16 kHz and below it
+/// codes SILK at or below 24 kb/s and CELT above. The SILK delay depends on
+/// its internal rate, which the input rate fixes here: measured at the
+/// 48 kHz output, it is 70 samples for narrowband (8 kHz input), 67 for
+/// mediumband (12 kHz) and 68 for wideband (16 kHz), the same as for 48 kHz
+/// input at those bandwidths.
+pub(crate) const fn pre_skip_for(bitrate: u32, fs_hz: u32) -> u16 {
+    if fs_hz >= 24_000 {
+        return if bitrate > 40_000 { 120 } else { 69 };
+    }
+    if bitrate > 24_000 {
+        return 120;
+    }
+    match fs_hz {
+        8_000 => 70,
+        12_000 => 67,
+        _ => 68,
+    }
 }
 
-/// Encodes 48 kHz PCM, given a piece at a time, into an Ogg Opus file
-/// written to any [`Write`] (RFC 7845).
+/// Encodes PCM at 48, 24, 16, 12 or 8 kHz, given a piece at a time, into an
+/// Ogg Opus file written to any [`Write`] (RFC 7845).
 ///
 /// [`new`](Self::new) writes the two header pages. [`write`](Self::write)
 /// takes interleaved `f32` samples in `[-1, 1]` in pieces of any length,
@@ -70,7 +92,8 @@ pub(crate) const fn pre_skip_for_bitrate(bitrate: u32) -> u16 {
 ///
 /// The file decodes back to exactly the number of frames written: pre-skip
 /// removes the encoder delay at the start, and the last page's granule
-/// position trims the padding at the end.
+/// position trims the padding at the end. A decoder at 48 kHz returns
+/// `48 000 / input_sample_rate` times as many frames as were written.
 ///
 /// Dropping the encoder without calling [`finish`](Self::finish) leaves the
 /// file without its last frames and its end-of-stream page.
@@ -93,6 +116,10 @@ pub struct OggOpusStreamEncoder<W: Write> {
     encoder: OpusEncoder,
     head: OpusHead,
     channels: usize,
+    /// Samples per channel in a 20 ms frame at the input rate.
+    frame_len: usize,
+    /// 48 kHz over the input rate.
+    upsample: u64,
     /// Interleaved samples of the frame being filled.
     frame: Vec<f32>,
     /// Frames passed to `write` so far.
@@ -116,28 +143,32 @@ impl<W: Write> OggOpusStreamEncoder<W> {
     ///
     /// # Errors
     ///
-    /// [`OggStreamError::InvalidInput`] when `channels` is not 1 or 2;
-    /// [`OggStreamError::Io`] when writing fails.
+    /// [`OggStreamError::InvalidInput`] when `channels` is not 1 or 2, or
+    /// `options.input_sample_rate` is not 48 000, 24 000, 16 000, 12 000 or
+    /// 8 000; [`OggStreamError::Io`] when writing fails.
     pub fn new(writer: W, channels: usize, options: &OggOpusEncodeOptions) -> Result<Self, OggStreamError> {
-        if channels != 1 && channels != 2 {
-            return Err(OggStreamError::InvalidInput("channels must be 1 or 2"));
-        }
-        let head = OpusHead::try_family0(
-            channels as u8,
-            pre_skip_for_bitrate(options.bitrate),
-            options.input_sample_rate,
-        )
-        .map_err(|_| OggStreamError::InvalidInput("channels must be 1 or 2"))?;
-        let writer = OggOpusStreamWriter::new(writer, &head, &options.tags, options.serial)?;
-        let mut encoder = OpusEncoder::try_new(channels).unwrap();
+        let fs_hz = options.input_sample_rate;
+        let mut encoder = OpusEncoder::try_with_rate(fs_hz, channels).map_err(|e| match e {
+            crate::ConfigError::InvalidSampleRate => {
+                OggStreamError::InvalidInput("input_sample_rate must be 48000, 24000, 16000, 12000 or 8000")
+            },
+            _ => OggStreamError::InvalidInput("channels must be 1 or 2"),
+        })?;
+        // The widest bandwidth the input rate carries.
         encoder.set_bandwidth(Bandwidth::FullBand);
         encoder.set_bitrate(Some(options.bitrate));
+        let head = OpusHead::try_family0(channels as u8, pre_skip_for(options.bitrate, fs_hz), fs_hz)
+            .map_err(|_| OggStreamError::InvalidInput("channels must be 1 or 2"))?;
+        let writer = OggOpusStreamWriter::new(writer, &head, &options.tags, options.serial)?;
+        let frame_len = fs_hz as usize / 50;
         Ok(OggOpusStreamEncoder {
             writer,
             encoder,
             head,
             channels,
-            frame: Vec::with_capacity(FRAME * channels),
+            frame_len,
+            upsample: u64::from(48_000 / fs_hz),
+            frame: Vec::with_capacity(frame_len * channels),
             frames_in: 0,
             packets: 0,
         })
@@ -155,7 +186,8 @@ impl<W: Write> OggOpusStreamEncoder<W> {
         self.channels
     }
 
-    /// The number of frames passed to [`write`](Self::write) so far.
+    /// The number of frames passed to [`write`](Self::write) so far, at the
+    /// input rate.
     #[must_use]
     pub const fn frames_written(&self) -> u64 {
         self.frames_in
@@ -196,9 +228,9 @@ impl<W: Write> OggOpusStreamEncoder<W> {
         Ok(self.writer.flush()?)
     }
 
-    /// Takes interleaved 48 kHz samples, `channels()` per frame. Each full
-    /// 20 ms frame is coded and written; the rest waits for the next call or
-    /// for [`finish`](Self::finish).
+    /// Takes interleaved samples at the input rate, `channels()` per frame.
+    /// Each full 20 ms frame is coded and written; the rest waits for the
+    /// next call or for [`finish`](Self::finish).
     ///
     /// # Errors
     ///
@@ -211,7 +243,7 @@ impl<W: Write> OggOpusStreamEncoder<W> {
                 "PCM length must be a whole number of frames",
             ));
         }
-        let full = FRAME * self.channels;
+        let full = self.frame_len * self.channels;
         let mut rest = pcm;
         while !rest.is_empty() {
             let take = rest.len().min(full - self.frame.len());
@@ -238,10 +270,11 @@ impl<W: Write> OggOpusStreamEncoder<W> {
     pub fn finish(mut self) -> Result<W, OggStreamError> {
         if self.frames_in > 0 {
             // The decoder drops the first `pre_skip` samples, so the packets
-            // must decode to at least `pre_skip + frames_in` samples.
-            let end = self.frames_in + u64::from(self.head.pre_skip);
-            let needed = end.div_ceil(FRAME as u64);
-            let full = FRAME * self.channels;
+            // must decode to at least `pre_skip + frames_in` samples, counted
+            // at 48 kHz.
+            let end = self.frames_in * self.upsample + u64::from(self.head.pre_skip);
+            let needed = end.div_ceil(FRAME_48K);
+            let full = self.frame_len * self.channels;
             while self.packets < needed {
                 self.frame.resize(full, 0.0);
                 let packet = self.encode_frame()?;

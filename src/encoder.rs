@@ -1,11 +1,13 @@
 //! The public Opus encoder (RFC 6716 §5).
 //!
-//! [`OpusEncoder::encode`] produces **CELT-only** packets at 48 kHz - a
-//! single CELT frame (TOC code 0) per call, across the four CELT frame sizes
-//! (2.5/5/10/20 ms), mono or stereo, any audio bandwidth. [`OpusEncoder::
-//! encode_silk`] produces **SILK-mode** packets (mono, 10/20/40/60 ms,
-//! narrowband/mediumband/wideband): the 48 kHz input is resampled to the
-//! SILK internal rate and coded by [`crate::silk::SilkEncoder`]. The heavy
+//! The encoder takes PCM at 48, 24, 16, 12 or 8 kHz
+//! ([`OpusEncoder::try_with_rate`]). [`OpusEncoder::encode`] produces
+//! **CELT-only** packets - a single CELT frame (TOC code 0) per call, across
+//! the four CELT frame sizes (2.5/5/10/20 ms), mono or stereo, any audio
+//! bandwidth the input rate carries. [`OpusEncoder::encode_silk`] produces
+//! **SILK-mode** packets (10/20/40/60 ms, narrowband/mediumband/wideband):
+//! the input is resampled to the SILK internal rate and coded by
+//! [`crate::silk::SilkEncoder`]. The heavy
 //! lifting is in [`crate::celt::encoder::CeltEncoder`] and the SILK encode
 //! modules; this layer chooses the TOC byte and frames a conformant Opus
 //! packet. [`OpusEncoder::encode_hybrid`] produces **hybrid** packets (SILK
@@ -61,9 +63,9 @@ pub enum Application {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EncodeError {
-    /// The frame had an unsupported number of samples per channel for the
-    /// chosen mode (CELT: 120/240/480/960; SILK: 480/960/1920/2880; hybrid:
-    /// 480/960 - all at 48 kHz), or the channel count did not match.
+    /// The frame had an unsupported length for the chosen mode (CELT: 2.5,
+    /// 5, 10 or 20 ms; SILK: 10, 20, 40 or 60 ms; hybrid: 10 or 20 ms, at
+    /// the encoder's input rate), or the channel count did not match.
     InvalidFrameSize,
     /// The output budget is outside the usable range (at least 3 bytes, at
     /// most 1275 - the Opus per-frame limit), or the coded packet could not
@@ -78,7 +80,9 @@ pub enum EncodeError {
 impl core::fmt::Display for EncodeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
-            EncodeError::InvalidFrameSize => "frame size must be 120/240/480/960 samples per channel at 48 kHz",
+            EncodeError::InvalidFrameSize => {
+                "frame length is not one the chosen mode codes at the encoder's sample rate"
+            },
             EncodeError::InvalidBudget => "output budget must be between 3 and 1275 bytes",
             EncodeError::InvalidBandRange => "CELT band range must end at a band from 1 to 21",
         };
@@ -136,7 +140,86 @@ fn compute_silk_rate_for_hybrid(rate: i32, swb: bool, channels: i32) -> i32 {
     silk_rate * channels.max(1)
 }
 
-/// A pure-Rust Opus encoder at 48 kHz, producing CELT, SILK (mono/stereo) and
+/// The SILK input resampler: the float front end for 48 kHz input, or the
+/// fixed-point SILK resampler for 8, 12, 16 and 24 kHz input. Both carry the
+/// same delay as the reference encoder for their rate pair, so the decoded
+/// SILK signal lines up the same way at every input rate.
+enum SilkInput {
+    Float48(crate::silk::encode::resample_in::EncDownsampler),
+    Fixed {
+        resampler: crate::silk::resampler::Resampler,
+        fs_in_hz: usize,
+        fs_out_hz: usize,
+    },
+}
+
+impl SilkInput {
+    /// A resampler from `fs_hz` (an encoder input rate) to `internal_khz`
+    /// (8, 12 or 16, never above the input rate).
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::InvalidFrameSize`] for any other pair of rates. The
+    /// encoder only asks for valid pairs: `try_with_rate` checked `fs_hz`, and
+    /// the mode decision picks `internal_khz` from 8, 12 and 16.
+    fn new(fs_hz: u32, internal_khz: i32) -> Result<Self, EncodeError> {
+        let input = if fs_hz == 48_000 {
+            usize::try_from(internal_khz)
+                .ok()
+                .and_then(crate::silk::encode::resample_in::EncDownsampler::new)
+                .map(SilkInput::Float48)
+        } else {
+            i32::try_from(fs_hz)
+                .ok()
+                .and_then(|fs| crate::silk::resampler::Resampler::new_enc(fs, internal_khz * 1000))
+                .map(|resampler| SilkInput::Fixed {
+                    resampler,
+                    fs_in_hz: fs_hz as usize,
+                    fs_out_hz: internal_khz as usize * 1000,
+                })
+        };
+        input.ok_or(EncodeError::InvalidFrameSize)
+    }
+
+    /// Resamples one channel of `f32` PCM in `[-1, 1]` (a whole number of
+    /// milliseconds) to `i16` at the internal rate.
+    fn process(&mut self, input: &[f32]) -> Vec<i16> {
+        match self {
+            SilkInput::Float48(ds) => crate::silk::encode::resample_in::resample_48k(ds, input),
+            SilkInput::Fixed {
+                resampler,
+                fs_in_hz,
+                fs_out_hz,
+            } => {
+                let pcm: Vec<i16> = input
+                    .iter()
+                    .map(|&v| (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16)
+                    .collect();
+                let mut out = vec![0i16; pcm.len() * *fs_out_hz / *fs_in_hz];
+                resampler.process(&mut out, &pcm);
+                out
+            },
+        }
+    }
+}
+
+/// The widest audio bandwidth input at `fs_hz` can carry.
+const fn bandwidth_for_rate(fs_hz: u32) -> Bandwidth {
+    match fs_hz {
+        8_000 => Bandwidth::NarrowBand,
+        12_000 => Bandwidth::MediumBand,
+        16_000 => Bandwidth::WideBand,
+        24_000 => Bandwidth::SuperWideBand,
+        _ => Bandwidth::FullBand,
+    }
+}
+
+/// The narrower of two bandwidths, usable in a `const fn`.
+const fn min_bandwidth(a: Bandwidth, b: Bandwidth) -> Bandwidth {
+    if (a as u8) <= (b as u8) { a } else { b }
+}
+
+/// A pure-Rust Opus encoder for PCM at 48, 24, 16, 12 or 8 kHz, producing CELT, SILK (mono/stereo) and
 /// hybrid packets; [`encode_auto`](Self::encode_auto) chooses the mode.
 ///
 /// ```
@@ -157,17 +240,12 @@ pub struct OpusEncoder {
     bandwidth: Bandwidth,
     /// SILK encoder + input resampler (mono SILK-mode path), created lazily
     /// for the current internal rate / subframe configuration.
-    silk: Option<(
-        crate::silk::encode::api::SilkEncoder,
-        crate::silk::encode::resample_in::EncDownsampler,
-        i32,
-        usize,
-    )>,
+    silk: Option<(crate::silk::encode::api::SilkEncoder, SilkInput, i32, usize)>,
     /// Stereo SILK encoder + per-channel input resamplers (created lazily).
     silk_stereo: Option<(
         crate::silk::encode::api::SilkStereoEncoder,
-        crate::silk::encode::resample_in::EncDownsampler,
-        crate::silk::encode::resample_in::EncDownsampler,
+        SilkInput,
+        SilkInput,
         i32,
         usize,
     )>,
@@ -226,6 +304,10 @@ pub struct OpusEncoder {
     use_inband_fec: bool,
     /// Expected packet loss percentage 0-100 (`OPUS_SET_PACKET_LOSS_PERC`).
     packet_loss_perc: u8,
+    /// The input sample rate in Hz: 8, 12, 16, 24 or 48 kHz.
+    fs_hz: u32,
+    /// 48 kHz over the input rate: 1, 2, 3, 4 or 6.
+    upsample: usize,
 }
 
 impl OpusEncoder {
@@ -235,13 +317,48 @@ impl OpusEncoder {
     ///
     /// [`ConfigError::InvalidChannels`] unless `channels` is 1 or 2.
     pub fn try_new(channels: usize) -> Result<Self, ConfigError> {
+        Self::try_with_rate(48_000, channels)
+    }
+
+    /// Creates an encoder for `channels` (1 or 2) that takes PCM at `fs_hz`:
+    /// 48, 24, 16, 12 or 8 kHz.
+    ///
+    /// The input is coded at its own rate, the way the reference encoder
+    /// does; it is never resampled to 48 kHz first. The audio bandwidth is
+    /// capped at what the input rate can carry: narrowband at 8 kHz,
+    /// mediumband at 12 kHz, wideband at 16 kHz, super-wideband at 24 kHz.
+    /// [`set_bandwidth`](Self::set_bandwidth) and
+    /// [`set_max_bandwidth`](Self::set_max_bandwidth) clamp to that cap. So
+    /// below 24 kHz the encoder codes SILK or CELT, never hybrid (which
+    /// needs super-wideband).
+    ///
+    /// Frame sizes are counted in samples at `fs_hz`: a 20 ms frame is
+    /// `fs_hz / 50` samples per channel. Inside, SILK resamples the input
+    /// straight to its 8, 12 or 16 kHz internal rate, and CELT treats the
+    /// input as 48 kHz audio with nothing above the input's Nyquist
+    /// frequency. The packets are ordinary Opus packets: a decoder at any
+    /// rate plays them, and a decoder at `fs_hz` returns exactly as many
+    /// samples as were coded.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::InvalidChannels`] unless `channels` is 1 or 2;
+    /// [`ConfigError::InvalidSampleRate`] for any other rate.
+    pub fn try_with_rate(fs_hz: u32, channels: usize) -> Result<Self, ConfigError> {
         if channels != 1 && channels != 2 {
             return Err(ConfigError::InvalidChannels);
         }
+        if !crate::decoder::is_opus_rate(fs_hz) {
+            return Err(ConfigError::InvalidSampleRate);
+        }
+        let upsample = (48_000 / fs_hz) as usize;
+        let mut celt = CeltEncoder::try_with_channels(channels)?;
+        celt.set_upsample(upsample);
+        let cap = bandwidth_for_rate(fs_hz);
         Ok(OpusEncoder {
-            celt: CeltEncoder::try_with_channels(channels).unwrap(),
+            celt,
             channels,
-            bandwidth: Bandwidth::FullBand,
+            bandwidth: cap,
             silk: None,
             silk_stereo: None,
             target_bitrate: None,
@@ -256,12 +373,35 @@ impl OpusEncoder {
             force_channels: None,
             signal: Signal::Auto,
             application: Application::Audio,
-            max_bandwidth: Bandwidth::FullBand,
+            max_bandwidth: cap,
             bandwidth_forced: false,
             mode_music_smooth: 0.5,
             use_inband_fec: false,
             packet_loss_perc: 0,
+            fs_hz,
+            upsample,
         })
+    }
+
+    /// The input sample rate in Hz (8, 12, 16, 24 or 48 kHz).
+    #[must_use]
+    pub const fn sample_rate(&self) -> u32 {
+        self.fs_hz
+    }
+
+    /// A CELT coder for `channels` (stereo for 2, mono otherwise) at this
+    /// encoder's input rate and settings.
+    fn new_celt(&self, channels: usize) -> CeltEncoder {
+        let mut celt = CeltEncoder::with_stereo(channels == 2);
+        celt.set_upsample(self.upsample);
+        celt.set_complexity(self.complexity);
+        celt.set_target_bitrate(self.target_bitrate);
+        celt
+    }
+
+    /// `per_ch` input samples in 48 kHz samples.
+    const fn to_48k(&self, per_ch: usize) -> usize {
+        per_ch * self.upsample
     }
 
     /// Resets the encoder to its freshly-created state (`OPUS_RESET_STATE`),
@@ -270,9 +410,7 @@ impl OpusEncoder {
     /// filter memory, the DTX activity run and the range oracle), so the next
     /// packet is coded as if it were the first.
     pub fn reset(&mut self) {
-        self.celt = CeltEncoder::try_with_channels(self.coded_channels()).unwrap();
-        self.celt.set_complexity(self.complexity);
-        self.celt.set_target_bitrate(self.target_bitrate);
+        self.celt = self.new_celt(self.coded_channels());
         self.silk = None;
         self.silk_stereo = None;
         self.last_final_range = 0;
@@ -334,9 +472,7 @@ impl OpusEncoder {
             // The coded channel count changed: rebuild the CELT coder for it and
             // drop the SILK encoders (they are keyed off the coded channels and
             // built lazily on the next encode).
-            self.celt = CeltEncoder::try_with_channels(after).unwrap();
-            self.celt.set_complexity(self.complexity);
-            self.celt.set_target_bitrate(self.target_bitrate);
+            self.celt = self.new_celt(after);
             self.silk = None;
             self.silk_stereo = None;
         }
@@ -502,13 +638,13 @@ impl OpusEncoder {
         false
     }
 
-    /// A 3 Hz one-pole high-pass on the interleaved
-    /// 48 kHz input, run before every encode to strip DC and sub-audible
-    /// rumble. The per-channel state (`hp_mem`) persists across frames.
+    /// A 3 Hz one-pole high-pass on the interleaved input, run before every
+    /// encode to strip DC and sub-audible rumble. The per-channel state
+    /// (`hp_mem`) persists across frames.
     fn dc_reject(&mut self, pcm: &[f32]) -> Vec<f32> {
         const CUTOFF_HZ: f32 = 3.0;
-        const COEF: f32 = 6.3 * CUTOFF_HZ / 48_000.0;
-        let coef2 = 1.0 - COEF;
+        let coef = 6.3 * CUTOFF_HZ / self.fs_hz as f32;
+        let coef2 = 1.0 - coef;
         let ch = self.channels;
         let mut out = vec![0.0f32; pcm.len()];
         for c in 0..ch {
@@ -517,7 +653,7 @@ impl OpusEncoder {
             while i < pcm.len() {
                 let x = pcm[i];
                 out[i] = x - m;
-                m = COEF * x + coef2 * m;
+                m = coef * x + coef2 * m;
                 i += ch;
             }
             self.hp_mem[c] = m;
@@ -527,14 +663,16 @@ impl OpusEncoder {
 
     /// Forces the coded audio bandwidth (`OPUS_SET_BANDWIDTH`). The CELT modes
     /// support narrowband, wideband, super-wideband and fullband; mediumband is
-    /// treated as wideband (CELT has no 6 kHz mode).
+    /// treated as wideband (CELT has no 6 kHz mode). A bandwidth wider than
+    /// the input rate can carry is lowered to it (see
+    /// [`try_with_rate`](Self::try_with_rate)).
     ///
     /// Calling this **pins** the bandwidth: [`encode_auto`](Self::encode_auto)
     /// then uses exactly this value instead of choosing one from the signal.
     /// Use [`set_auto_bandwidth`](Self::set_auto_bandwidth) to restore automatic
     /// selection (capped by [`set_max_bandwidth`](Self::set_max_bandwidth)).
     pub const fn set_bandwidth(&mut self, bandwidth: Bandwidth) {
-        self.bandwidth = bandwidth;
+        self.bandwidth = min_bandwidth(bandwidth, bandwidth_for_rate(self.fs_hz));
         self.bandwidth_forced = true;
     }
 
@@ -587,9 +725,10 @@ impl OpusEncoder {
 
     /// Caps the bandwidth the automatic selection may choose
     /// (`OPUS_SET_MAX_BANDWIDTH`). Has no effect when a bandwidth is forced via
-    /// [`set_bandwidth`](Self::set_bandwidth).
+    /// [`set_bandwidth`](Self::set_bandwidth). The cap never goes above what
+    /// the input rate can carry.
     pub const fn set_max_bandwidth(&mut self, bandwidth: Bandwidth) {
-        self.max_bandwidth = bandwidth;
+        self.max_bandwidth = min_bandwidth(bandwidth, bandwidth_for_rate(self.fs_hz));
     }
 
     /// Sets the target bitrate in bits/s (`OPUS_SET_BITRATE`). For CELT
@@ -737,7 +876,7 @@ impl OpusEncoder {
     /// When no bandwidth is forced (see [`set_bandwidth`](Self::set_bandwidth) /
     /// [`set_auto_bandwidth`](Self::set_auto_bandwidth)), the coded bandwidth is
     /// chosen from the signal's spectral extent and the bitrate, capped by
-    /// [`max_bandwidth`](Self::max_bandwidth). `pcm` is interleaved 48 kHz f32;
+    /// [`max_bandwidth`](Self::max_bandwidth). `pcm` is interleaved f32 at the input rate;
     /// see [`encode`](Self::encode), [`encode_silk`](Self::encode_silk) and
     /// [`encode_hybrid`](Self::encode_hybrid) for the per-mode details.
     ///
@@ -748,7 +887,8 @@ impl OpusEncoder {
         if self.channels == 0 || pcm.len() % self.channels != 0 {
             return Err(EncodeError::InvalidFrameSize);
         }
-        let per_ch = pcm.len() / self.channels;
+        // Frame sizes below are in 48 kHz samples.
+        let per_ch = self.to_48k(pcm.len() / self.channels);
 
         // DTX: for 10 ms+ frames, once the input has been inactive long enough,
         // send a 1-byte TOC-only packet (the decoder conceals it). Decided once
@@ -756,7 +896,7 @@ impl OpusEncoder {
         if self.use_dtx {
             if per_ch >= 480 {
                 let active = self.frame_active(pcm);
-                let frame_ms_q1 = (per_ch as i32 * 2 * 1000) / 48_000;
+                let frame_ms_q1 = (per_ch as i32 * 2 * 1000) / 48_000; // per_ch is in 48 kHz samples
                 if self.decide_dtx(active, frame_ms_q1) && self.last_toc != 0 {
                     self.last_final_range = 0;
                     return Ok(alloc::vec![self.last_toc]);
@@ -775,7 +915,7 @@ impl OpusEncoder {
         let need_analysis =
             matches!(per_ch, 480 | 960) && (!self.bandwidth_forced || self.mode_decision_uses_analysis());
         let analysis = if need_analysis {
-            analyze_frame(pcm, self.channels)
+            analyze_frame(pcm, self.channels, self.fs_hz)
         } else {
             FrameAnalysis {
                 music_probability: self.mode_music_smooth,
@@ -837,7 +977,7 @@ impl OpusEncoder {
         self.last_final_range
     }
 
-    /// The encoder's algorithmic delay in samples at 48 kHz
+    /// The encoder's algorithmic delay in samples at 48 kHz, whatever the input rate
     /// (`OPUS_GET_LOOKAHEAD`) - the number of leading output samples the decoder
     /// should skip (`pre_skip`) to align its output with the input.
     ///
@@ -854,19 +994,21 @@ impl OpusEncoder {
         120
     }
 
-    /// Encodes one frame of interleaved 48 kHz f32 PCM in `[-1, 1]` into an
-    /// Opus packet of at most `max_bytes` bytes (including the TOC).
+    /// Encodes one frame of interleaved f32 PCM in `[-1, 1]`, at the input
+    /// rate, into a CELT-only Opus packet of at most `max_bytes` bytes
+    /// (including the TOC).
     ///
     /// # Errors
     ///
-    /// [`EncodeError::InvalidFrameSize`] if `pcm` is not 120/240/480/960
-    /// samples per channel; [`EncodeError::InvalidBudget`] if `max_bytes`
-    /// is outside `3..=1275`.
+    /// [`EncodeError::InvalidFrameSize`] if `pcm` is not 2.5, 5, 10 or 20 ms
+    /// per channel (120, 240, 480 or 960 samples at 48 kHz);
+    /// [`EncodeError::InvalidBudget`] if `max_bytes` is outside `3..=1275`.
     pub fn encode(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
         if self.channels == 0 || pcm.len() % self.channels != 0 {
             return Err(EncodeError::InvalidFrameSize);
         }
-        let n = pcm.len() / self.channels;
+        // `n` is the frame length in 48 kHz samples.
+        let n = self.to_48k(pcm.len() / self.channels);
         let lm = match n {
             120 => 0u8,
             240 => 1,
@@ -910,14 +1052,14 @@ impl OpusEncoder {
         Ok(packet)
     }
 
-    /// Encodes one frame of interleaved 48 kHz f32 PCM in `[-1, 1]` as a
-    /// SILK-mode Opus packet (mono or stereo). The frame must be 10, 20, 40 or
-    /// 60 ms (480/960/1920/2880 samples per channel). The audio bandwidth
-    /// selects the SILK internal rate: narrowband (8 kHz), mediumband
-    /// (12 kHz), or wideband (16 kHz; super-wideband/fullband are treated as
-    /// wideband, since pure SILK tops out there). The 48 kHz input is
-    /// resampled per channel to the internal rate, coded (mid/side for
-    /// stereo), and wrapped with the SILK TOC.
+    /// Encodes one frame of interleaved f32 PCM in `[-1, 1]`, at the input
+    /// rate, as a SILK-mode Opus packet (mono or stereo). The frame must be
+    /// 10, 20, 40 or 60 ms (480/960/1920/2880 samples per channel at 48 kHz).
+    /// The audio bandwidth selects the SILK internal rate: narrowband
+    /// (8 kHz), mediumband (12 kHz), or wideband (16 kHz; super-wideband/
+    /// fullband are treated as wideband, since pure SILK tops out there). The
+    /// input is resampled per channel to the internal rate, coded (mid/side
+    /// for stereo), and wrapped with the SILK TOC.
     ///
     /// # Errors
     ///
@@ -928,7 +1070,7 @@ impl OpusEncoder {
         if self.channels == 0 || pcm.len() % self.channels != 0 {
             return Err(EncodeError::InvalidFrameSize);
         }
-        let per_ch = pcm.len() / self.channels;
+        let per_ch = self.to_48k(pcm.len() / self.channels);
         let (frame_ms, lm) = match per_ch {
             480 => (10usize, 0u8),
             960 => (20, 1),
@@ -961,8 +1103,7 @@ impl OpusEncoder {
                 Some(slot) if !need_new => slot,
                 _ => (
                     crate::silk::encode::api::SilkEncoder::new_unchecked(internal_khz, nb_subfr),
-                    crate::silk::encode::resample_in::EncDownsampler::new(internal_khz as usize)
-                        .ok_or(EncodeError::InvalidFrameSize)?,
+                    SilkInput::new(self.fs_hz, internal_khz)?,
                     internal_khz,
                     nb_subfr,
                 ),
@@ -972,7 +1113,7 @@ impl OpusEncoder {
             silk.set_complexity(self.complexity);
             silk.set_inband_fec(self.use_inband_fec);
             silk.set_packet_loss_perc(i32::from(self.packet_loss_perc));
-            let internal = crate::silk::encode::resample_in::resample_48k(resampler, pcm);
+            let internal = resampler.process(pcm);
             // Closed-loop rate control: fit the byte budget (less the TOC).
             let p = silk.try_encode_capped(&internal, max_bytes - 1)?;
             self.last_final_range = silk.final_range();
@@ -987,10 +1128,8 @@ impl OpusEncoder {
                 Some(slot) if !need_new => slot,
                 _ => (
                     crate::silk::encode::api::SilkStereoEncoder::new_unchecked(internal_khz, nb_subfr),
-                    crate::silk::encode::resample_in::EncDownsampler::new(internal_khz as usize)
-                        .ok_or(EncodeError::InvalidFrameSize)?,
-                    crate::silk::encode::resample_in::EncDownsampler::new(internal_khz as usize)
-                        .ok_or(EncodeError::InvalidFrameSize)?,
+                    SilkInput::new(self.fs_hz, internal_khz)?,
+                    SilkInput::new(self.fs_hz, internal_khz)?,
                     internal_khz,
                     nb_subfr,
                 ),
@@ -1002,8 +1141,8 @@ impl OpusEncoder {
             silk.set_packet_loss_perc(i32::from(self.packet_loss_perc));
             let lf: Vec<f32> = pcm.iter().step_by(2).copied().collect();
             let rf: Vec<f32> = pcm.iter().skip(1).step_by(2).copied().collect();
-            let li = crate::silk::encode::resample_in::resample_48k(rl, &lf);
-            let ri = crate::silk::encode::resample_in::resample_48k(rr, &rf);
+            let li = rl.process(&lf);
+            let ri = rr.process(&rf);
             let p = silk.try_encode(&li, &ri)?;
             self.last_final_range = silk.final_range();
             p
@@ -1024,7 +1163,7 @@ impl OpusEncoder {
     /// Encodes one frame as a **hybrid** Opus packet (mono or stereo, 10/20 ms,
     /// super-wideband or fullband): SILK codes the wideband low band and CELT
     /// the high band (bands 17..end) in a single shared range coder. `pcm` is
-    /// interleaved 48 kHz f32.
+    /// interleaved f32 at the input rate, which must be 24 or 48 kHz.
     ///
     /// # Errors
     ///
@@ -1035,7 +1174,7 @@ impl OpusEncoder {
         if self.channels == 0 || pcm.len() % self.channels != 0 {
             return Err(EncodeError::InvalidFrameSize);
         }
-        let per_ch = pcm.len() / self.channels;
+        let per_ch = self.to_48k(pcm.len() / self.channels);
         let (frame_ms, lm) = match per_ch {
             480 => (10usize, 0u8),
             960 => (20, 1),
@@ -1080,7 +1219,7 @@ impl OpusEncoder {
                 Some(slot) if !need_new => slot,
                 _ => (
                     crate::silk::encode::api::SilkEncoder::new_unchecked(16, nb_subfr),
-                    crate::silk::encode::resample_in::EncDownsampler::new(16).ok_or(EncodeError::InvalidFrameSize)?,
+                    SilkInput::new(self.fs_hz, 16)?,
                     16,
                     nb_subfr,
                 ),
@@ -1094,7 +1233,7 @@ impl OpusEncoder {
             // the regular frames (and thus the CELT high band).
             silk.set_inband_fec(self.use_inband_fec);
             silk.set_packet_loss_perc(i32::from(self.packet_loss_perc));
-            let internal = crate::silk::encode::resample_in::resample_48k(resampler, pcm);
+            let internal = resampler.process(pcm);
             // Hard bit cap so the SILK low band leaves the CELT high band room.
             silk.try_encode_into(&mut enc, &internal, Some((silk_cap * 8) as i32))?;
         } else {
@@ -1107,8 +1246,8 @@ impl OpusEncoder {
                 Some(slot) if !need_new => slot,
                 _ => (
                     crate::silk::encode::api::SilkStereoEncoder::new_unchecked(16, nb_subfr),
-                    crate::silk::encode::resample_in::EncDownsampler::new(16).ok_or(EncodeError::InvalidFrameSize)?,
-                    crate::silk::encode::resample_in::EncDownsampler::new(16).ok_or(EncodeError::InvalidFrameSize)?,
+                    SilkInput::new(self.fs_hz, 16)?,
+                    SilkInput::new(self.fs_hz, 16)?,
                     16,
                     nb_subfr,
                 ),
@@ -1123,8 +1262,8 @@ impl OpusEncoder {
             silk.set_packet_loss_perc(i32::from(self.packet_loss_perc));
             let lf: Vec<f32> = pcm.iter().step_by(2).copied().collect();
             let rf: Vec<f32> = pcm.iter().skip(1).step_by(2).copied().collect();
-            let li = crate::silk::encode::resample_in::resample_48k(rl, &lf);
-            let ri = crate::silk::encode::resample_in::resample_48k(rr, &rf);
+            let li = rl.process(&lf);
+            let ri = rr.process(&rf);
             // Hard bit cap so the stereo SILK low band leaves the CELT high
             // band room (mid + side share the cumulative budget).
             silk.try_encode_into(&mut enc, &li, &ri, Some((silk_cap * 8) as i32))?;

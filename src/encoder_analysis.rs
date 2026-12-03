@@ -33,12 +33,16 @@ pub(crate) struct FrameAnalysis {
     pub energy: f32,
 }
 
-/// Analyse one frame of interleaved 48 kHz f32 PCM (down-mixed to mono here).
+/// Analyse one frame of interleaved f32 PCM at `fs_hz` (down-mixed to mono
+/// here).
 ///
 /// The estimates are intentionally scale-tolerant: every discriminator is an
 /// *energy ratio* or a *correlation*, so absolute level only matters for the
-/// silence gate.
-pub(crate) fn analyze_frame(pcm: &[f32], channels: usize) -> FrameAnalysis {
+/// silence gate. Below 48 kHz, a band edge at or above the input's Nyquist
+/// frequency holds all the energy, so the detected bandwidth never exceeds
+/// what the input rate carries; the zero-crossing rate is counted per
+/// 48 kHz sample so its thresholds mean the same at every rate.
+pub(crate) fn analyze_frame(pcm: &[f32], channels: usize, fs_hz: u32) -> FrameAnalysis {
     let ch = channels.max(1);
     let n = pcm.len() / ch;
     if n == 0 {
@@ -61,11 +65,15 @@ pub(crate) fn analyze_frame(pcm: &[f32], channels: usize) -> FrameAnalysis {
     // edges (Hz): 4000 (NB), 6000 (MB), 8000 (WB), 12000 (SWB); above 12 kHz is
     // FB. The slice energy is the increase between successive low-pass energies.
     // The lowpass coefficient for cutoff f is a = dt/(rc+dt), rc = 1/(2*pi*f),
-    // dt = 1/48000.
-    const FS: f32 = 48_000.0;
+    // dt = 1/fs. An edge at or past the Nyquist frequency passes everything
+    // (coefficient 1), so all the energy counts as below it.
+    let fs = fs_hz as f32;
     let lp_coef = |f_hz: f32| -> f32 {
+        if 2.0 * f_hz >= fs {
+            return 1.0;
+        }
         let rc = 1.0 / (core::f32::consts::TAU * f_hz);
-        let dt = 1.0 / FS;
+        let dt = 1.0 / fs;
         dt / (rc + dt)
     };
     let (a0, a1, a2, a3) = (lp_coef(4_000.0), lp_coef(6_000.0), lp_coef(8_000.0), lp_coef(12_000.0));
@@ -130,7 +138,7 @@ pub(crate) fn analyze_frame(pcm: &[f32], channels: usize) -> FrameAnalysis {
     // speech, bass-heavy tone), near 0 is broadband/noise-like.
     let lag1_corr = if r0 > 1e-12 { (r1 / r0).clamp(-1.0, 1.0) } else { 0.0 };
     // Zero-crossings per sample: low for voiced/bass, high for bright/noisy.
-    let zcr = zc as f32 / n as f32;
+    let zcr = zc as f32 / n as f32 * (fs / 48_000.0);
 
     // --- Recommended bandwidth ---------------------------------------------
     // Pick the narrowest bandwidth that still contains essentially all the
@@ -202,7 +210,7 @@ mod tests {
         // A 300 Hz voiced tone with a couple of low formants, nothing above
         // 3.5 kHz - unmistakably speech-band.
         let pcm = tone(&[(180.0, 0.5), (900.0, 0.25), (2400.0, 0.1)], 960);
-        let a = analyze_frame(&pcm, 1);
+        let a = analyze_frame(&pcm, 1, 48_000);
         assert!(
             a.music_probability < 0.45,
             "expected speech, got p={}",
@@ -222,7 +230,7 @@ mod tests {
     fn bright_broadband_reads_as_music() {
         // Strong content up to 15 kHz - fullband music.
         let pcm = tone(&[(220.0, 0.3), (3000.0, 0.3), (9000.0, 0.35), (15000.0, 0.3)], 960);
-        let a = analyze_frame(&pcm, 1);
+        let a = analyze_frame(&pcm, 1, 48_000);
         assert!(
             a.music_probability > 0.55,
             "expected music, got p={}",
@@ -233,7 +241,7 @@ mod tests {
 
     #[test]
     fn silence_is_handled() {
-        let a = analyze_frame(&[0.0; 960], 1);
+        let a = analyze_frame(&[0.0; 960], 1, 48_000);
         assert!(a.energy < 1e-9);
     }
 }

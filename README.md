@@ -57,6 +57,8 @@ let mut dec = OpusDecoder::try_with_rate(48_000, 1)?; // rate, channels
 let pcm = dec.decode_packet(&packet)?;
 ```
 
+The encoder also takes 8, 12, 16 and 24 kHz PCM: `OpusEncoder::try_with_rate(16_000, 1)` counts frames at 16 kHz (320 samples for 20 ms) and caps the audio bandwidth at what that rate carries. The Ogg stream encoder takes the same rates through `OggOpusEncodeOptions::input_sample_rate`.
+
 ```rust
 // Whole Ogg Opus files.
 let (pcm, head) = ruopus::decode_ogg_opus(&bytes)?;

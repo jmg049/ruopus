@@ -86,7 +86,7 @@ fn libopus_encoder(
 
 /// A ruopus encoder with the bench settings.
 fn our_encoder(bw: Bandwidth, br: u32, complexity: u8) -> Result<ruopus::OpusEncoder, ruopus::ConfigError> {
-    let mut oe = ruopus::OpusEncoder::try_new(1)?;
+    let mut oe = ruopus::OpusEncoder::try_with_rate(FS as u32, 1)?;
     oe.set_bandwidth(our_bw(bw));
     oe.set_bitrate(Some(br));
     oe.set_complexity(complexity);

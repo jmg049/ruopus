@@ -8,12 +8,19 @@ use pyo3::types::PyBytes;
 use super::enums::{Application, Bandwidth, Signal};
 use super::numpy_io::borrow_interleaved_f32;
 
-/// An Opus encoder for a single stream at 48 kHz.
+/// An Opus encoder for a single stream at 48, 24, 16, 12 or 8 kHz.
 ///
-/// Encodes one frame of interleaved 48 kHz ``float32`` PCM (a 1-D interleaved
-/// array, or a 2-D ``(frames, channels)`` array) into an Opus packet returned
-/// as ``bytes``. Configuration is exposed as properties (:attr:`complexity`,
-/// :attr:`bitrate`, :attr:`dtx`, :attr:`bandwidth`, :attr:`signal`,
+/// Encodes one frame of interleaved ``float32`` PCM at :attr:`sample_rate`
+/// (a 1-D interleaved array, or a 2-D ``(frames, channels)`` array) into an
+/// Opus packet returned as ``bytes``. Frame lengths are counted at
+/// :attr:`sample_rate`: 20 ms is ``sample_rate // 50`` frames.
+///
+/// Below 48 kHz the input is coded at its own rate, not resampled to
+/// 48 kHz first, and the audio bandwidth is capped at what the rate can
+/// carry: narrowband at 8 kHz, mediumband at 12 kHz, wideband at 16 kHz,
+/// super-wideband at 24 kHz. :attr:`bandwidth` and :attr:`max_bandwidth`
+/// are lowered to that cap. Hybrid packets need 24 kHz or more. Configuration is exposed as properties
+/// (:attr:`complexity`, :attr:`bitrate`, :attr:`dtx`, :attr:`bandwidth`, :attr:`signal`,
 /// :attr:`application`, :attr:`max_bandwidth`); the encoder is stateful, so
 /// feed it consecutive frames from one stream.
 ///
@@ -21,6 +28,9 @@ use super::numpy_io::borrow_interleaved_f32;
 /// ----------
 /// channels : int
 ///     1 (mono) or 2 (stereo).
+/// sample_rate : int, optional
+///     Input sample rate in Hz: 48000, 24000, 16000, 12000 or 8000.
+///     Defaults to 48000.
 /// complexity : int, optional
 ///     Encode complexity 0-10 (higher is better quality and slower).
 ///     Defaults to 10.
@@ -30,7 +40,14 @@ use super::numpy_io::borrow_interleaved_f32;
 /// dtx : bool, optional
 ///     Enable discontinuous transmission. Defaults to ``False``.
 /// bandwidth : Bandwidth, optional
-///     Coded audio bandwidth. Defaults to :attr:`Bandwidth.FullBand`.
+///     Coded audio bandwidth, lowered to what ``sample_rate`` carries.
+///     Defaults to :attr:`Bandwidth.FullBand`.
+///
+/// Raises
+/// ------
+/// ValueError
+///     When ``channels`` is not 1 or 2, or ``sample_rate`` is not one of the
+///     five rates.
 ///
 /// Examples
 /// --------
@@ -79,6 +96,7 @@ impl OpusEncoder {
     #[pyo3(signature = (
         channels,
         *,
+        sample_rate = 48_000,
         complexity = 10,
         bitrate = None,
         dtx = false,
@@ -92,6 +110,7 @@ impl OpusEncoder {
     #[allow(clippy::too_many_arguments, reason = "mirrors the Opus encoder control surface")]
     fn new(
         channels: usize,
+        sample_rate: u32,
         complexity: u8,
         bitrate: Option<u32>,
         dtx: bool,
@@ -102,11 +121,8 @@ impl OpusEncoder {
         inband_fec: bool,
         packet_loss_perc: u8,
     ) -> PyResult<Self> {
-        if channels != 1 && channels != 2 {
-            return Err(PyValueError::new_err("channels must be 1 or 2"));
-        }
-        let mut inner =
-            crate::encoder::OpusEncoder::try_new(channels).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let mut inner = crate::encoder::OpusEncoder::try_with_rate(sample_rate, channels)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         inner.set_complexity(complexity);
         inner.set_bitrate(bitrate);
         inner.set_dtx(dtx);
@@ -116,6 +132,9 @@ impl OpusEncoder {
         inner.set_bandwidth(bandwidth.into());
         inner.set_inband_fec(inband_fec);
         inner.set_packet_loss_perc(packet_loss_perc);
+        // The encoder lowers both bandwidths to what the rate carries.
+        let bandwidth = inner.bandwidth().into();
+        let max_bandwidth = inner.max_bandwidth().into();
         Ok(Self {
             inner,
             channels,
@@ -138,6 +157,12 @@ impl OpusEncoder {
     #[getter]
     fn channels(&self) -> usize {
         self.channels
+    }
+
+    /// Input sample rate in Hz (48000, 24000, 16000, 12000 or 8000).
+    #[getter]
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
     }
 
     /// Encode complexity 0-10 (``OPUS_SET_COMPLEXITY``); higher is better
@@ -233,7 +258,7 @@ impl OpusEncoder {
     #[setter]
     fn set_bandwidth(&mut self, bandwidth: Bandwidth) {
         self.inner.set_bandwidth(bandwidth.into());
-        self.bandwidth = bandwidth;
+        self.bandwidth = self.inner.bandwidth().into();
         self.bandwidth_forced = true;
     }
 
@@ -290,7 +315,7 @@ impl OpusEncoder {
     #[setter]
     fn set_max_bandwidth(&mut self, bandwidth: Bandwidth) {
         self.inner.set_max_bandwidth(bandwidth.into());
-        self.max_bandwidth = bandwidth;
+        self.max_bandwidth = self.inner.max_bandwidth().into();
     }
 
     /// Force the coded channel count (``OPUS_SET_FORCE_CHANNELS``).
@@ -358,9 +383,10 @@ impl OpusEncoder {
     /// Parameters
     /// ----------
     /// pcm : numpy.ndarray
-    ///     Interleaved 48 kHz ``float32`` PCM in ``[-1, 1]``: a 1-D array or a
-    ///     2-D ``(frames, channels)`` array. Frames per channel must be one of
-    ///     120, 240, 480, 960, 1920, 2880 (2.5-60 ms).
+    ///     Interleaved ``float32`` PCM in ``[-1, 1]`` at :attr:`sample_rate`:
+    ///     a 1-D array or a 2-D ``(frames, channels)`` array. The frame must
+    ///     be 2.5, 5, 10, 20, 40 or 60 ms (at 48 kHz: 120, 240, 480, 960,
+    ///     1920 or 2880 frames).
     /// max_bytes : int, optional
     ///     Output budget in bytes, ``3..=1275``. Defaults to 1275.
     ///
@@ -388,8 +414,8 @@ impl OpusEncoder {
     /// Parameters
     /// ----------
     /// pcm : numpy.ndarray
-    ///     Interleaved 48 kHz ``float32`` PCM; 120/240/480/960 samples per
-    ///     channel (2.5/5/10/20 ms).
+    ///     Interleaved ``float32`` PCM at :attr:`sample_rate`; 2.5, 5, 10 or
+    ///     20 ms (at 48 kHz: 120, 240, 480 or 960 frames).
     /// max_bytes : int, optional
     ///     Output budget in bytes, ``3..=1275``. Defaults to 1275.
     ///
@@ -417,8 +443,8 @@ impl OpusEncoder {
     /// Parameters
     /// ----------
     /// pcm : numpy.ndarray
-    ///     Interleaved 48 kHz ``float32`` PCM; 480/960/1920/2880 samples per
-    ///     channel (10/20/40/60 ms).
+    ///     Interleaved ``float32`` PCM at :attr:`sample_rate`; 10, 20, 40 or
+    ///     60 ms (at 48 kHz: 480, 960, 1920 or 2880 frames).
     /// max_bytes : int, optional
     ///     Output budget in bytes, ``3..=1275``. Defaults to 1275.
     ///
@@ -446,8 +472,8 @@ impl OpusEncoder {
     /// Parameters
     /// ----------
     /// pcm : numpy.ndarray
-    ///     Interleaved 48 kHz ``float32`` PCM; 480/960 samples per channel
-    ///     (10/20 ms).
+    ///     Interleaved ``float32`` PCM at :attr:`sample_rate` (24 or 48 kHz);
+    ///     10 or 20 ms (at 48 kHz: 480 or 960 frames).
     /// max_bytes : int, optional
     ///     Output budget in bytes, ``3..=1275``. Defaults to 1275.
     ///
@@ -472,8 +498,9 @@ impl OpusEncoder {
 
     fn __repr__(&self) -> String {
         format!(
-            "OpusEncoder(channels={}, complexity={}, bitrate={}, dtx={})",
+            "OpusEncoder(channels={}, sample_rate={}, complexity={}, bitrate={}, dtx={})",
             self.channels,
+            self.inner.sample_rate(),
             self.complexity,
             self.bitrate.map_or_else(|| "None".to_string(), |b| b.to_string()),
             if self.dtx { "True" } else { "False" },

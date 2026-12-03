@@ -1,8 +1,9 @@
 //! Randomized differential robustness sweep for the encoder.
 //!
-//! Encodes diverse random signals across the full config space (channels,
-//! bandwidth, bitrate, frame size, DTX, per-mode entry points) and decodes
-//! each, asserting no panic, correct output length, and finite samples - and,
+//! Encodes diverse random signals across the full config space (input rate,
+//! channels, bandwidth, bitrate, frame size, DTX, per-mode entry points) and
+//! decodes each at the input rate, asserting no panic, one frame of output
+//! per packet, and finite samples - and,
 //! for the modes whose state stays in sync, a matching final range. A seeded
 //! LCG makes every run reproducible; pass an iteration count as arg 1.
 //!
@@ -35,7 +36,9 @@ const BANDWIDTHS: [Bandwidth; 5] = [
     Bandwidth::SuperWideBand,
     Bandwidth::FullBand,
 ];
+/// Frame sizes in 48 kHz samples; divided by `48 kHz / rate` per stream.
 const FRAME_SIZES: [usize; 6] = [120, 240, 480, 960, 1920, 2880];
+const RATES: [u32; 5] = [8_000, 12_000, 16_000, 24_000, 48_000];
 
 /// Builds a random signal of `n` samples per channel, interleaved for `ch`.
 fn signal(rng: &mut Rng, n: usize, ch: usize) -> Vec<f32> {
@@ -91,8 +94,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut fails = 0u64;
     for it in 0..iters {
         let ch = 1 + rng.below(2) as usize;
-        let mut enc = OpusEncoder::try_new(ch)?;
-        let mut dec = OpusDecoder::try_with_rate(48_000, ch)?;
+        let rate = RATES[rng.below(5) as usize];
+        let up = (48_000 / rate) as usize;
+        let mut enc = OpusEncoder::try_with_rate(rate, ch)?;
+        let mut dec = OpusDecoder::try_with_rate(rate, ch)?;
         enc.set_bandwidth(BANDWIDTHS[rng.below(5) as usize]);
         let br = 6_000 + rng.below(200_000);
         enc.set_bitrate(if rng.below(4) == 0 { None } else { Some(br as u32) });
@@ -101,7 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // A short stream of several frames.
         for _ in 0..1 + rng.below(8) {
             let spf = FRAME_SIZES[rng.below(6) as usize];
-            let pcm = signal(&mut rng, spf, ch);
+            let pcm = signal(&mut rng, spf / up, ch);
             let method = rng.below(4);
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match method {
                 0 => enc.encode_auto(&pcm, 1275),
@@ -112,7 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }));
             let packet = match res {
                 Err(_) => {
-                    eprintln!("PANIC it={it} ch={ch} spf={spf} method={method} br={br} bw_idx encode",);
+                    eprintln!("PANIC it={it} rate={rate} ch={ch} spf={spf} method={method} br={br} encode");
                     fails += 1;
                     break;
                 },
@@ -128,6 +133,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 },
                 Ok(Ok(out)) => {
+                    if packet.len() > 1 && out.len() != pcm.len() {
+                        eprintln!(
+                            "LENGTH it={it} rate={rate} ch={ch} spf={spf} method={method}: {} != {}",
+                            out.len(),
+                            pcm.len()
+                        );
+                        fails += 1;
+                        break;
+                    }
                     if out.iter().any(|v| !v.is_finite()) {
                         eprintln!("NON-FINITE it={it} ch={ch} spf={spf} method={method} br={br}");
                         fails += 1;

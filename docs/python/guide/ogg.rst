@@ -135,6 +135,19 @@ build the file in memory. Leaving the ``with`` block calls
    enc.write(np.zeros((48_000, 2), dtype=np.float32))
    data = enc.finish()
 
+The encoder takes 48 kHz PCM unless you pass ``input_sample_rate``. With
+``8000``, ``12000``, ``16000`` or ``24000`` it codes the audio at that rate,
+with the bandwidth capped at what the rate carries, and stores the rate in the
+header. The decoders always return 48 kHz, so a 16 kHz file decodes to three
+times as many frames as were written:
+
+.. code-block:: python
+
+   enc = ruopus.OggOpusStreamEncoder(None, 1, input_sample_rate=16_000)
+   enc.write(np.zeros((16_000, 1), dtype=np.float32))   # 1 s at 16 kHz
+   pcm, head = ruopus.decode_ogg_opus(enc.finish())
+   assert pcm.shape == (48_000, 1) and head.input_sample_rate == 16_000
+
 The decoder reads a path, ``bytes``, or a binary file object. Its output
 matches :func:`~ruopus.decode_ogg_opus` sample for sample:
 

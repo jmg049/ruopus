@@ -451,7 +451,8 @@ impl Write for Sink {
     }
 }
 
-/// Encodes 48 kHz PCM, given a piece at a time, into an Ogg Opus file.
+/// Encodes PCM at 48, 24, 16, 12 or 8 kHz, given a piece at a time, into an
+/// Ogg Opus file.
 ///
 /// Each full 20 ms frame is coded as one fullband packet, and each page is
 /// written as soon as it is full. :meth:`finish` codes the rest, pads to
@@ -479,13 +480,18 @@ impl Write for Sink {
 /// serial : int, optional
 ///     Serial number of the Ogg stream. Defaults to 1.
 /// input_sample_rate : int, optional
-///     Sample rate of the original audio, stored as metadata only. The PCM
-///     passed to :meth:`write` is always 48 kHz. Defaults to 48 000.
+///     Sample rate of the PCM passed to :meth:`write`: 48000, 24000, 16000,
+///     12000 or 8000. It is also stored in the header. Below 48 kHz the
+///     audio is coded at its own rate, with the bandwidth capped at what the
+///     rate carries. A decoder at 48 kHz returns ``48000 //
+///     input_sample_rate`` times as many frames as were written. Defaults to
+///     48 000.
 ///
 /// Raises
 /// ------
 /// ValueError
-///     When ``channels`` is not 1 or 2.
+///     When ``channels`` is not 1 or 2, or ``input_sample_rate`` is not one
+///     of the five rates.
 /// OSError
 ///     When creating or writing the file fails.
 ///
@@ -604,8 +610,8 @@ impl OggOpusStreamEncoder {
         self.inner.is_none()
     }
 
-    /// Adds 48 kHz PCM. Each full 20 ms frame is coded and written; the rest
-    /// waits for the next call or for :meth:`finish`.
+    /// Adds PCM at ``input_sample_rate``. Each full 20 ms frame is coded and
+    /// written; the rest waits for the next call or for :meth:`finish`.
     ///
     /// Parameters
     /// ----------

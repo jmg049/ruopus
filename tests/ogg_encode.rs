@@ -185,7 +185,7 @@ fn stream_encoder_writes_its_options() {
         bitrate: 32_000,
         tags,
         serial: 0xBEEF,
-        input_sample_rate: 44_100,
+        input_sample_rate: 24_000,
     };
     let pcm = signal(10_000, 2);
     let mut enc = OggOpusStreamEncoder::new(Vec::new(), 2, &options).expect("new");
@@ -195,10 +195,11 @@ fn stream_encoder_writes_its_options() {
 
     let reader = OggOpusReader::new(&file).expect("read");
     assert_eq!(reader.serial(), 0xBEEF);
-    assert_eq!(reader.head().input_sample_rate, 44_100);
+    assert_eq!(reader.head().input_sample_rate, 24_000);
     assert_eq!(reader.tags().vendor, b"test vendor");
     assert_eq!(reader.tags().get("title").as_deref(), Some("Streamed"));
-    assert_eq!(decode_ogg_opus(&file).expect("decode").0.len(), pcm.len());
+    // 24 kHz input decodes at 48 kHz to twice the frames.
+    assert_eq!(decode_ogg_opus(&file).expect("decode").0.len(), 2 * pcm.len());
 }
 
 #[test]
