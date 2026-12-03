@@ -15,7 +15,7 @@ pub const OPUS_HEAD_MAGIC: [u8; 8] = *b"OpusHead";
 /// Magic signature of the comment header (RFC 7845 §5.2).
 pub const OPUS_TAGS_MAGIC: [u8; 8] = *b"OpusTags";
 
-/// Why an Ogg Opus stream failed to parse.
+/// Why an Ogg Opus stream failed to parse or write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OggOpusError {
@@ -28,6 +28,10 @@ pub enum OggOpusError {
     UnsupportedVersion(u8),
     /// The comment header is missing, malformed, or truncated.
     InvalidCommentHeader,
+    /// A writer was given a final granule position outside the final packet:
+    /// before the end of the previous packet, or after the end of the final
+    /// one.
+    InvalidGranule,
 }
 
 impl fmt::Display for OggOpusError {
@@ -39,6 +43,7 @@ impl fmt::Display for OggOpusError {
                 write!(f, "unsupported Ogg Opus encapsulation version {v}")
             },
             OggOpusError::InvalidCommentHeader => f.write_str("malformed OpusTags comment header"),
+            OggOpusError::InvalidGranule => f.write_str("final granule position is outside the final packet"),
         }
     }
 }
@@ -502,6 +507,10 @@ pub(crate) fn packet_samples_48k(packet: &[u8]) -> Option<u64> {
 /// organization): ID header alone on the BOS page, comment header completing
 /// its own page, then audio packets with granule positions accumulated from
 /// their TOC durations.
+///
+/// Granule positions count decoded samples from zero, pre-skip included
+/// (RFC 7845 §4). To trim the end of the stream to the input length, close it
+/// with [`push_final`](Self::push_final).
 #[derive(Debug, Clone)]
 pub struct OggOpusWriter {
     out: Vec<u8>,
@@ -524,14 +533,13 @@ impl OggOpusWriter {
         OggOpusWriter {
             out,
             pages,
-            granule: u64::from(head.pre_skip),
+            granule: 0,
             finished: false,
         }
     }
 
-    /// Appends one Opus packet. Granule positions advance by the packet's TOC
-    /// duration; the first packet's position additionally covers the
-    /// pre-skip, per RFC 7845 §4.5.
+    /// Appends one Opus packet. The granule position advances by the
+    /// packet's TOC duration.
     ///
     /// `last` marks the final packet and closes the stream with the EOS flag.
     pub fn push(&mut self, packet: &[u8], last: bool) {
@@ -543,6 +551,28 @@ impl OggOpusWriter {
         }
     }
 
+    /// Appends the final packet with an explicit granule position and closes
+    /// the stream with the EOS flag.
+    ///
+    /// `granule_position` is the stream's total decoded length in 48 kHz
+    /// samples, pre-skip included: `pre_skip` plus the number of input
+    /// frames. A decoder drops the decoded samples past it (end trimming,
+    /// RFC 7845 §4.4).
+    ///
+    /// # Errors
+    ///
+    /// [`OggOpusError::InvalidGranule`] when `granule_position` is before the
+    /// end of the previous packet or after the end of this one. Nothing is
+    /// written then.
+    pub fn push_final(&mut self, packet: &[u8], granule_position: u64) -> Result<(), OggOpusError> {
+        let end = check_final_granule(self.granule, packet, granule_position)?;
+        debug_assert!(!self.finished, "stream already finished");
+        self.granule = end;
+        self.pages.push(&mut self.out, packet, end, true);
+        self.finished = true;
+        Ok(())
+    }
+
     /// Finishes the stream (emitting an empty EOS page if no packet was
     /// marked `last`) and returns the serialized file.
     #[must_use]
@@ -552,4 +582,14 @@ impl OggOpusWriter {
         }
         self.out
     }
+}
+
+/// Checks that `granule_position` lies within the packet that follows
+/// position `previous`, and returns it.
+pub(crate) fn check_final_granule(previous: u64, packet: &[u8], granule_position: u64) -> Result<u64, OggOpusError> {
+    let end = previous.saturating_add(packet_samples_48k(packet).unwrap_or(0));
+    if granule_position < previous || granule_position > end {
+        return Err(OggOpusError::InvalidGranule);
+    }
+    Ok(granule_position)
 }

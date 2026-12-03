@@ -1,0 +1,238 @@
+//! Streaming Ogg Opus encoding: PCM in, a complete Ogg Opus file out to any
+//! [`Write`].
+
+use std::io::Write;
+use std::vec::Vec;
+
+use super::opus::{OpusHead, OpusTags};
+use super::stream::{OggOpusStreamWriter, OggStreamError};
+use crate::{Bandwidth, OpusEncoder};
+
+/// Samples per channel in each packet: 20 ms at 48 kHz.
+const FRAME: usize = 960;
+
+/// Settings for [`OggOpusStreamEncoder`].
+///
+/// ```
+/// use ruopus::ogg::OggOpusEncodeOptions;
+///
+/// let options = OggOpusEncodeOptions {
+///     bitrate: 96_000,
+///     ..OggOpusEncodeOptions::default()
+/// };
+/// assert_eq!(options.serial, 1);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OggOpusEncodeOptions {
+    /// Target bit rate in bits/s. Above 40 000 the encoder codes CELT, at or
+    /// below it hybrid (see [`OpusEncoder::encode_auto`]).
+    pub bitrate: u32,
+    /// The comment header: vendor string and `TAG=value` comments.
+    pub tags: OpusTags,
+    /// Serial number of the Ogg logical bitstream.
+    pub serial: u32,
+    /// Sample rate of the original audio in Hz, written to `OpusHead` as
+    /// metadata only. The PCM given to the encoder is always 48 kHz.
+    pub input_sample_rate: u32,
+}
+
+impl Default for OggOpusEncodeOptions {
+    /// 64 kb/s, vendor `ruopus` with no comments, serial 1, input rate
+    /// 48 000 Hz.
+    fn default() -> Self {
+        OggOpusEncodeOptions {
+            bitrate: 64_000,
+            tags: OpusTags {
+                vendor: b"ruopus".to_vec(),
+                comments: Vec::new(),
+            },
+            serial: 1,
+            input_sample_rate: 48_000,
+        }
+    }
+}
+
+/// The pre-skip for the mode fullband [`OpusEncoder::encode_auto`] picks at
+/// `bitrate`: the CELT window overlap (120 samples) above 40 kb/s, the hybrid
+/// delay (69 samples) at or below it.
+pub(crate) const fn pre_skip_for_bitrate(bitrate: u32) -> u16 {
+    if bitrate > 40_000 { 120 } else { 69 }
+}
+
+/// Encodes 48 kHz PCM, given a piece at a time, into an Ogg Opus file
+/// written to any [`Write`] (RFC 7845).
+///
+/// [`new`](Self::new) writes the two header pages. [`write`](Self::write)
+/// takes interleaved `f32` samples in `[-1, 1]` in pieces of any length,
+/// codes each full 20 ms frame as one fullband packet, and writes each page
+/// as soon as it is full. [`finish`](Self::finish) codes the rest, adds
+/// enough silence to cover the encoder delay, and writes the last page.
+///
+/// The file decodes back to exactly the number of frames written: pre-skip
+/// removes the encoder delay at the start, and the last page's granule
+/// position trims the padding at the end.
+///
+/// Dropping the encoder without calling [`finish`](Self::finish) leaves the
+/// file without its last frames and its end-of-stream page.
+///
+/// ```
+/// use ruopus::ogg::{OggOpusEncodeOptions, OggOpusStreamEncoder};
+///
+/// let mut enc = OggOpusStreamEncoder::new(Vec::new(), 2, &OggOpusEncodeOptions::default())?;
+/// let chunk = vec![0.0f32; 2 * 500]; // 500 stereo frames
+/// for _ in 0..10 {
+///     enc.write(&chunk)?;
+/// }
+/// let file: Vec<u8> = enc.finish()?;
+/// let (pcm, _) = ruopus::decode_ogg_opus(&file)?;
+/// assert_eq!(pcm.len(), 2 * 5000);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub struct OggOpusStreamEncoder<W: Write> {
+    writer: OggOpusStreamWriter<W>,
+    encoder: OpusEncoder,
+    head: OpusHead,
+    channels: usize,
+    /// Interleaved samples of the frame being filled.
+    frame: Vec<f32>,
+    /// Frames passed to `write` so far.
+    frames_in: u64,
+    /// Packets written so far.
+    packets: u64,
+}
+
+impl<W: Write> core::fmt::Debug for OggOpusStreamEncoder<W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OggOpusStreamEncoder")
+            .field("head", &self.head)
+            .field("frames_written", &self.frames_in)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<W: Write> OggOpusStreamEncoder<W> {
+    /// Sets up an encoder for `channels` (1 or 2) and writes the header
+    /// pages to `writer`.
+    ///
+    /// # Errors
+    ///
+    /// [`OggStreamError::InvalidInput`] when `channels` is not 1 or 2;
+    /// [`OggStreamError::Io`] when writing fails.
+    pub fn new(writer: W, channels: usize, options: &OggOpusEncodeOptions) -> Result<Self, OggStreamError> {
+        if channels != 1 && channels != 2 {
+            return Err(OggStreamError::InvalidInput("channels must be 1 or 2"));
+        }
+        let head = OpusHead::family0(
+            channels as u8,
+            pre_skip_for_bitrate(options.bitrate),
+            options.input_sample_rate,
+        );
+        let writer = OggOpusStreamWriter::new(writer, &head, &options.tags, options.serial)?;
+        let mut encoder = OpusEncoder::new(channels);
+        encoder.set_bandwidth(Bandwidth::FullBand);
+        encoder.set_bitrate(Some(options.bitrate));
+        Ok(OggOpusStreamEncoder {
+            writer,
+            encoder,
+            head,
+            channels,
+            frame: Vec::with_capacity(FRAME * channels),
+            frames_in: 0,
+            packets: 0,
+        })
+    }
+
+    /// The identification header written at the start of the file.
+    #[must_use]
+    pub const fn head(&self) -> &OpusHead {
+        &self.head
+    }
+
+    /// The number of interleaved channels.
+    #[must_use]
+    pub const fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// The number of frames passed to [`write`](Self::write) so far.
+    #[must_use]
+    pub const fn frames_written(&self) -> u64 {
+        self.frames_in
+    }
+
+    /// The underlying writer.
+    #[must_use]
+    pub const fn get_ref(&self) -> &W {
+        self.writer.get_ref()
+    }
+
+    /// Takes interleaved 48 kHz samples, `channels()` per frame. Each full
+    /// 20 ms frame is coded and written; the rest waits for the next call or
+    /// for [`finish`](Self::finish).
+    ///
+    /// # Errors
+    ///
+    /// [`OggStreamError::InvalidInput`] when `pcm.len()` is not a multiple of
+    /// `channels()` (nothing is taken then); [`OggStreamError::Encode`] when
+    /// a frame cannot be coded; [`OggStreamError::Io`] when writing fails.
+    pub fn write(&mut self, pcm: &[f32]) -> Result<(), OggStreamError> {
+        if pcm.len() % self.channels != 0 {
+            return Err(OggStreamError::InvalidInput(
+                "PCM length must be a whole number of frames",
+            ));
+        }
+        let full = FRAME * self.channels;
+        let mut rest = pcm;
+        while !rest.is_empty() {
+            let take = rest.len().min(full - self.frame.len());
+            self.frame.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.frame.len() == full {
+                let packet = self.encode_frame()?;
+                self.writer.push(&packet, false)?;
+            }
+        }
+        self.frames_in += (pcm.len() / self.channels) as u64;
+        Ok(())
+    }
+
+    /// Codes the remaining samples, pads with silence to cover the encoder
+    /// delay, writes the last page with the end-of-stream flag and the
+    /// granule position that trims the padding, flushes, and returns the
+    /// writer.
+    ///
+    /// # Errors
+    ///
+    /// [`OggStreamError::Encode`] when a frame cannot be coded;
+    /// [`OggStreamError::Io`] when writing or flushing fails.
+    pub fn finish(mut self) -> Result<W, OggStreamError> {
+        if self.frames_in > 0 {
+            // The decoder drops the first `pre_skip` samples, so the packets
+            // must decode to at least `pre_skip + frames_in` samples.
+            let end = self.frames_in + u64::from(self.head.pre_skip);
+            let needed = end.div_ceil(FRAME as u64);
+            let full = FRAME * self.channels;
+            while self.packets < needed {
+                self.frame.resize(full, 0.0);
+                let packet = self.encode_frame()?;
+                if self.packets == needed {
+                    self.writer.push_final(&packet, end)?;
+                } else {
+                    self.writer.push(&packet, false)?;
+                }
+            }
+        }
+        Ok(self.writer.finish()?)
+    }
+
+    /// Codes the full frame buffer as one packet and empties it.
+    fn encode_frame(&mut self) -> Result<Vec<u8>, OggStreamError> {
+        let packet = self
+            .encoder
+            .encode_auto(&self.frame, 1275)
+            .map_err(OggStreamError::Encode)?;
+        self.frame.clear();
+        self.packets += 1;
+        Ok(packet)
+    }
+}

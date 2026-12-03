@@ -7,8 +7,11 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - Streaming Ogg Opus (needs the `std` feature). `OggOpusStreamDecoder` decodes from any `std::io::Read` one page at a time, with the same output as `decode_ogg_opus`. Over `Read + Seek` it also gives the length in frames (`duration`) and seeks to any PCM frame (`seek`). A seek finds the page by bisecting the file, then decodes 80 ms of pre-roll before the target. `seek_with_preroll` sets a longer pre-roll. `OggOpusStreamReader` gives packets with granule positions, and can seek to a granule position. `OggOpusStreamWriter` writes pages to any `std::io::Write` as they fill, with the same bytes as `OggOpusWriter`. Errors use the new `OggStreamError`
+- `OggOpusStreamEncoder` (needs the `std` feature) encodes 48 kHz PCM given a piece at a time into an Ogg Opus file written to any `std::io::Write`. Settings come from `OggOpusEncodeOptions` (bit rate, tags, serial number, input sample rate). `finish` pads to cover the encoder delay and sets the end granule position, so the file decodes to exactly the frames written
+- `OggOpusWriter::push_final` and `OggOpusStreamWriter::push_final` close the stream with an explicit granule position, for end trimming. A granule outside the final packet is an error (`OggOpusError::InvalidGranule`)
 ### Fixed
 
+- `encode_ogg_opus` files decode to exactly the input length. Before, the output was padded to whole 20 ms packets, and an input that was a whole number of packets lost its last pre-skip samples. Granule positions now count from zero, as RFC 7845 requires, in `OggOpusWriter` and `OggOpusStreamWriter` too
 - Ogg packet reading drops the tail of a packet whose first page is lost, instead of returning that tail as a packet of its own
 - Docs now match the code: the encoder complexity default is 10 (the Rust docs said 5), NumPy 1.22 is the minimum (the install guide said 1.24), and the Python wheels are built per Python version, not abi3 (a `pyproject.toml` comment said abi3)
 

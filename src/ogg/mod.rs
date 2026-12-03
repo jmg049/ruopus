@@ -15,14 +15,19 @@
 //! `std` feature, the streaming types read from any `std::io::Read` one page at
 //! a time, seek by granule position over `Read + Seek`, and write to any
 //! `std::io::Write`: [`OggOpusStreamReader`] (packets), [`OggOpusStreamDecoder`]
-//! (PCM, with seeking) and [`OggOpusStreamWriter`].
+//! (PCM, with seeking), [`OggOpusStreamWriter`] (packets) and
+//! [`OggOpusStreamEncoder`] (PCM).
 
 mod crc;
+#[cfg(feature = "std")]
+mod encode;
 mod opus;
 mod page;
 #[cfg(feature = "std")]
 mod stream;
 
+#[cfg(feature = "std")]
+pub use encode::{OggOpusEncodeOptions, OggOpusStreamEncoder};
 pub use opus::{AudioPacket, ChannelMapping, OggOpusError, OggOpusReader, OggOpusWriter, OpusHead, OpusTags};
 pub use page::{CAPTURE_PATTERN, NO_GRANULE, OggError, OggPacket, PacketReader, Page, PageReader, PageWriter};
 #[cfg(feature = "std")]

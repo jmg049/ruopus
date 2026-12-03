@@ -2,7 +2,8 @@
 //! RFC 3533/7845, and interop against a real libopus/ffmpeg-produced file.
 
 use ruopus::ogg::{
-    NO_GRANULE, OggOpusReader, OggOpusWriter, OpusHead, OpusTags, PacketReader, Page, PageReader, PageWriter,
+    NO_GRANULE, OggOpusError, OggOpusReader, OggOpusWriter, OpusHead, OpusTags, PacketReader, Page, PageReader,
+    PageWriter,
 };
 
 /// A real Ogg Opus file produced by ffmpeg/libopus: 0.5 s of 440 Hz mono.
@@ -108,10 +109,35 @@ fn ogg_opus_write_read_round_trip() {
     }
     assert_eq!(got, packets, "packets survive byte-identically");
 
-    // Each 20 ms packet advances the granule by 960, starting above pre-skip.
-    let expected: Vec<u64> = (1..=7).map(|i| 312 + i * 960).collect();
+    // Each 20 ms packet advances the granule by 960, counting from zero
+    // (RFC 7845 §4: pre-skip samples are counted, not added on top).
+    let expected: Vec<u64> = (1..=7).map(|i| i * 960).collect();
     assert_eq!(granules, expected);
-    assert_eq!(reader.pcm_duration_48k(), Some(7 * 960));
+    assert_eq!(reader.pcm_duration_48k(), Some(7 * 960 - 312));
+}
+
+#[test]
+fn push_final_sets_the_end_granule() {
+    let head = OpusHead::family0(1, 312, 48_000);
+    let tags = OpusTags::default();
+    let packets: Vec<Vec<u8>> = (0..3).map(|i| fake_packet(30, i as u8)).collect();
+
+    let mut writer = OggOpusWriter::new(&head, &tags, 5);
+    writer.push(&packets[0], false);
+    writer.push(&packets[1], false);
+    // The final packet covers granules 1920..=2880.
+    assert_eq!(writer.push_final(&packets[2], 1919), Err(OggOpusError::InvalidGranule));
+    assert_eq!(writer.push_final(&packets[2], 2881), Err(OggOpusError::InvalidGranule));
+    writer
+        .push_final(&packets[2], 2000)
+        .expect("granule inside the final packet");
+    let file = writer.finish();
+
+    let reader = OggOpusReader::new(&file).expect("readable");
+    assert_eq!(reader.pcm_duration_48k(), Some(2000 - 312));
+    let last = PageReader::new(&file).last().expect("pages");
+    assert!(last.eos);
+    assert_eq!(last.granule_position, 2000);
 }
 
 #[test]

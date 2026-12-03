@@ -1148,60 +1148,33 @@ impl OpusEncoder {
 /// Encodes interleaved 48 kHz f32 PCM into a complete **Ogg Opus** file
 /// (RFC 7845): the `OpusHead`/`OpusTags` headers followed by the audio page
 /// stream, fullband and 20 ms per packet via [`OpusEncoder::encode_auto`].
-/// `channels` is 1 or 2; `bitrate` is the target in bits/s. The final partial
-/// frame is zero-padded. This is the symmetric counterpart to
-/// [`decode_ogg_opus`](crate::decode_ogg_opus) - together they let the codec
-/// read and write standard `.opus` files.
+/// `channels` is 1 or 2; `bitrate` is the target in bits/s. This is the
+/// symmetric counterpart to [`decode_ogg_opus`](crate::decode_ogg_opus), and
+/// the whole-buffer form of [`OggOpusStreamEncoder`](crate::ogg::OggOpusStreamEncoder).
 ///
-/// `pre_skip` matches the reconstruction delay of the mode fullband
+/// The file decodes back to exactly `pcm.len() / channels` frames, aligned
+/// with the input. `pre_skip` matches the delay of the mode fullband
 /// `encode_auto` selects for `bitrate` - 120 samples for CELT (> 40 kb/s),
-/// 69 for hybrid (≤ 40 kb/s) - so the decoder trims the warm-up and the output
-/// aligns with the input (verified at zero lag).
+/// 69 for hybrid (≤ 40 kb/s) - and the last page's granule position trims
+/// the silence that pads the final packet.
 ///
 /// # Panics
 ///
 /// Panics if `channels` is not 1 or 2, or `pcm.len()` is not a multiple of it.
 #[must_use]
 pub fn encode_ogg_opus(pcm: &[f32], channels: usize, bitrate: u32) -> Vec<u8> {
-    use crate::ogg::{OggOpusWriter, OpusHead, OpusTags};
+    use crate::ogg::{OggOpusEncodeOptions, OggOpusStreamEncoder};
 
     assert!(channels == 1 || channels == 2, "channels must be 1 or 2");
     assert!(pcm.len() % channels == 0, "pcm length must be a whole number of frames");
 
-    const FRAME: usize = 960; // 20 ms at 48 kHz
-    // Fullband encode_auto picks hybrid at ≤ 40 kb/s (SILK delay, 69) and CELT
-    // above (MDCT overlap, 120).
-    let pre_skip: u16 = if bitrate > 40_000 { 120 } else { 69 };
-
-    let head = OpusHead::family0(channels as u8, pre_skip, 48_000);
-    let tags = OpusTags {
-        vendor: b"ruopus".to_vec(),
-        comments: Vec::new(),
+    let options = OggOpusEncodeOptions {
+        bitrate,
+        ..OggOpusEncodeOptions::default()
     };
-    let mut writer = OggOpusWriter::new(&head, &tags, 1);
-
-    let per_ch = pcm.len() / channels;
-    if per_ch == 0 {
-        return writer.finish();
-    }
-
-    let mut enc = OpusEncoder::new(channels);
-    enc.set_bandwidth(Bandwidth::FullBand);
-    enc.set_bitrate(Some(bitrate));
-
-    let frame_samples = FRAME * channels;
-    let n_frames = per_ch.div_ceil(FRAME);
-    for f in 0..n_frames {
-        let start = f * frame_samples;
-        let end = (start + frame_samples).min(pcm.len());
-        let mut frame = pcm[start..end].to_vec();
-        frame.resize(frame_samples, 0.0); // zero-pad the final partial frame
-        let packet = enc
-            .encode_auto(&frame, 1275)
-            .expect("encode_auto produces a packet for a 20 ms frame");
-        writer.push(&packet, f + 1 == n_frames);
-    }
-    writer.finish()
+    let mut enc = OggOpusStreamEncoder::new(Vec::new(), channels, &options).expect("writing to a Vec cannot fail");
+    enc.write(pcm).expect("encode_auto produces a packet for a 20 ms frame");
+    enc.finish().expect("encode_auto produces a packet for a 20 ms frame")
 }
 
 #[cfg(test)]

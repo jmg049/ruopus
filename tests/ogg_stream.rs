@@ -328,6 +328,24 @@ fn streaming_writer_matches_whole_buffer_writer() {
         }
         assert_eq!(stream.finish().expect("finish"), whole.finish());
     }
+
+    // Closing with an explicit end granule.
+    let mut whole = OggOpusWriter::new(&head, &tags, 99);
+    let mut stream = OggOpusStreamWriter::new(Vec::new(), &head, &tags, 99).expect("write");
+    let (last, rest) = packets.split_last().expect("packets");
+    for p in rest {
+        whole.push(p, false);
+        stream.push(p, false).expect("write");
+    }
+    let end = rest.len() as u64 * 960 + 100;
+    assert!(
+        stream.push_final(last, end + 960).is_err(),
+        "granule past the final packet"
+    );
+    whole.push_final(last, end).expect("granule");
+    stream.push_final(last, end).expect("granule");
+    assert!(stream.push_final(last, end).is_err(), "push after the last packet");
+    assert_eq!(stream.finish().expect("finish"), whole.finish());
 }
 
 #[test]

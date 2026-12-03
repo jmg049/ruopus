@@ -13,7 +13,10 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::vec::Vec;
 
-use super::opus::{AudioPacket, OPUS_HEAD_MAGIC, OggOpusError, OpusHead, OpusTags, packet_samples_48k, resolve_group};
+use super::opus::{
+    AudioPacket, OPUS_HEAD_MAGIC, OggOpusError, OpusHead, OpusTags, check_final_granule, packet_samples_48k,
+    resolve_group,
+};
 use super::page::{NO_GRANULE, OggError, OggPacket, PacketAssembler, Page, PageWriter, find_capture};
 use crate::decoder::{OggChannelDecoder, output_gain};
 use crate::packet::PacketError;
@@ -51,6 +54,11 @@ pub enum OggStreamError {
         /// The stream's length in PCM frames.
         duration: u64,
     },
+    /// The encoder rejected a frame.
+    Encode(crate::EncodeError),
+    /// An argument is out of range: the channel count, a PCM buffer that is
+    /// not a whole number of frames, or a write after the stream finished.
+    InvalidInput(&'static str),
 }
 
 impl core::fmt::Display for OggStreamError {
@@ -66,6 +74,8 @@ impl core::fmt::Display for OggStreamError {
                     "seek to frame {requested} is past the end of the stream ({duration} frames)"
                 )
             },
+            Self::Encode(e) => write!(f, "Opus encode error: {e}"),
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
         }
     }
 }
@@ -76,6 +86,7 @@ impl std::error::Error for OggStreamError {
             Self::Io(e) => Some(e),
             Self::Container(e) => Some(e),
             Self::Packet(e) => Some(e),
+            Self::Encode(e) => Some(e),
             _ => None,
         }
     }
@@ -957,7 +968,7 @@ impl<W: Write> OggOpusStreamWriter<W> {
             writer,
             pages: PageWriter::new(serial),
             scratch: Vec::new(),
-            granule: u64::from(head.pre_skip),
+            granule: 0,
             finished: false,
         };
         // Granule position must be zero on both header pages (RFC 7845 §4).
@@ -990,6 +1001,33 @@ impl<W: Write> OggOpusStreamWriter<W> {
         if last {
             self.finished = true;
         }
+        self.write_scratch()
+    }
+
+    /// Appends the final packet with an explicit granule position, as
+    /// [`OggOpusWriter::push_final`](super::OggOpusWriter::push_final) does,
+    /// and writes the last page.
+    ///
+    /// `granule_position` is `pre_skip` plus the number of input frames; a
+    /// decoder drops the decoded samples past it (RFC 7845 §4.4).
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] when the stream is already closed, or
+    /// when `granule_position` is before the end of the previous packet or
+    /// after the end of this one; otherwise any error from writing.
+    pub fn push_final(&mut self, packet: &[u8], granule_position: u64) -> io::Result<()> {
+        if self.finished {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Ogg Opus stream already finished",
+            ));
+        }
+        let end = check_final_granule(self.granule, packet, granule_position)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        self.granule = end;
+        self.pages.push(&mut self.scratch, packet, end, true);
+        self.finished = true;
         self.write_scratch()
     }
 
