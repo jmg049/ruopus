@@ -65,23 +65,39 @@ unsafe fn op_pvq_search_avx2(input: &[f32], iy_out: &mut [i32], k: usize) -> f32
     xs[n..cap].fill(0.0);
 
     // Broadcast the horizontal max of an 8-lane vector to all lanes.
-    #[allow(unsafe_code)]
+    //
+    // From Rust 1.87 these intrinsics are safe to call inside an AVX2
+    // function and the `unsafe` block is not needed; before 1.87 it is.
+    // `unused_unsafe` is allowed so both build without warnings.
+    #[allow(unsafe_code, unused_unsafe)]
     #[target_feature(enable = "avx2")]
     unsafe fn hmax(v: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
         use core::arch::x86_64::*;
-        let v = _mm256_max_ps(v, _mm256_permute2f128_ps::<0x01>(v, v));
-        let v = _mm256_max_ps(v, _mm256_shuffle_ps::<0x4E>(v, v));
-        _mm256_max_ps(v, _mm256_shuffle_ps::<0xB1>(v, v))
+        // SAFETY: register-only AVX intrinsics, no memory access. AVX2 is
+        // enabled on this function, which is only called from the AVX2
+        // kernel, itself reached only when the CPU has AVX2.
+        unsafe {
+            let v = _mm256_max_ps(v, _mm256_permute2f128_ps::<0x01>(v, v));
+            let v = _mm256_max_ps(v, _mm256_shuffle_ps::<0x4E>(v, v));
+            _mm256_max_ps(v, _mm256_shuffle_ps::<0xB1>(v, v))
+        }
     }
-    // Scalar max of an 8-lane i32 vector.
-    #[allow(unsafe_code)]
+    // Scalar max of an 8-lane i32 vector. The `unsafe` block is needed
+    // before Rust 1.87 only, as for `hmax`.
+    #[allow(unsafe_code, unused_unsafe)]
     #[target_feature(enable = "avx2")]
     unsafe fn hmax_i32(p: core::arch::x86_64::__m256i) -> i32 {
         use core::arch::x86_64::*;
-        let m = _mm_max_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256::<1>(p));
-        let m = _mm_max_epi32(m, _mm_shuffle_epi32::<0x4E>(m));
-        let m = _mm_max_epi32(m, _mm_shuffle_epi32::<0xB1>(m));
-        _mm_cvtsi128_si32(m)
+        // SAFETY: register-only SSE4.1/AVX2 intrinsics, no memory access.
+        // AVX2 (which includes SSE4.1) is enabled on this function, which is
+        // only called from the AVX2 kernel, itself reached only when the CPU
+        // has AVX2.
+        unsafe {
+            let m = _mm_max_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256::<1>(p));
+            let m = _mm_max_epi32(m, _mm_shuffle_epi32::<0x4E>(m));
+            let m = _mm_max_epi32(m, _mm_shuffle_epi32::<0xB1>(m));
+            _mm_cvtsi128_si32(m)
+        }
     }
 
     // SAFETY: every vector access below starts at `j < n ≤ cap - 7`, within the
