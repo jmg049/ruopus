@@ -2057,18 +2057,18 @@ The encoder also takes PCM at 8, 12, 16 and 24~kHz, as the reference encoder
 does. The input is never resampled to 48~kHz first. Instead:
 \begin{itemize}
   \item The audio bandwidth is capped at what the input rate can carry:
-        narrowband at 8~kHz, mediumband at 12~kHz, wideband at 16~kHz and
-        super-wideband at 24~kHz. Hybrid needs super-wideband, so below
-        24~kHz each frame is SILK or CELT.
+    narrowband at 8~kHz, mediumband at 12~kHz, wideband at 16~kHz and
+    super-wideband at 24~kHz. Hybrid needs super-wideband, so below
+    24~kHz each frame is SILK or CELT.
   \item SILK resamples the input straight to its 8, 12 or 16~kHz internal
-        rate with the reference encoder's resampler.
+    rate with the reference encoder's resampler.
   \item CELT treats the input as 48~kHz audio by putting zeros between the
-        samples. That copies the spectrum above the input's Nyquist
-        frequency, so after the MDCT the encoder clears those bins and
-        scales the rest up to make up for the zeros. The CELT delay stays
-        120 samples at 48~kHz.
+    samples. That copies the spectrum above the input's Nyquist
+    frequency, so after the MDCT the encoder clears those bins and
+    scales the rest up to make up for the zeros. The CELT delay stays
+    120 samples at 48~kHz.
   \item The SILK input is held back so that SILK has the same delay as
-        CELT, within one input sample, at every input rate.
+    CELT, within one input sample, at every input rate.
 \end{itemize}
 Frame sizes are counted at the input rate (a 20~ms frame is 320 samples at
 16~kHz), but pre-skip and granule positions stay in 48~kHz samples, as
