@@ -56,13 +56,16 @@ pub struct OpusEncoder {
     packet_loss_perc: u8,
 }
 
+/// One of the Rust encoder's `encode*` methods.
+type EncodeFn = fn(&mut crate::encoder::OpusEncoder, &[f32], usize) -> Result<Vec<u8>, crate::encoder::EncodeError>;
+
 impl OpusEncoder {
     fn encode_with<'py>(
         &mut self,
         py: Python<'py>,
         pcm: &PyReadonlyArrayDyn<'_, f32>,
         max_bytes: usize,
-        f: fn(&mut crate::encoder::OpusEncoder, &[f32], usize) -> Result<Vec<u8>, crate::encoder::EncodeError>,
+        f: EncodeFn,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let pcm = borrow_interleaved_f32(pcm, self.channels)?;
         let packet = py.detach(|| f(&mut self.inner, &pcm, max_bytes))?;

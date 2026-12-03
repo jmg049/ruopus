@@ -45,6 +45,10 @@ impl From<Mode> for crate::packet::Mode {
 /// Audio bandwidth of an Opus frame (RFC 6716 §2.1.3, §3.1).
 #[pyclass(eq, eq_int, frozen, hash, ord, from_py_object, module = "ruopus", name = "Bandwidth")]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[allow(
+    clippy::enum_variant_names,
+    reason = "the names match the Rust `Bandwidth` and the RFC 6716 terms"
+)]
 pub enum Bandwidth {
     /// 4 kHz audio bandwidth, 8 kHz effective sample rate.
     NarrowBand,

@@ -22,11 +22,6 @@ pub fn borrow_1d<'a, T: Element + Copy>(arr: &'a PyReadonlyArray1<'a, T>) -> Cow
     }
 }
 
-/// Move an owned `Vec<T>` into a 1-D NumPy array with no copy.
-pub fn vec_to_numpy_1d<T: Element>(py: Python<'_>, v: Vec<T>) -> Bound<'_, PyArray1<T>> {
-    PyArray1::from_vec(py, v)
-}
-
 /// Borrow an interleaved f32 PCM buffer from a NumPy array for encoding.
 ///
 /// Accepts a 1-D interleaved array or a 2-D ``(frames, channels)`` array (the

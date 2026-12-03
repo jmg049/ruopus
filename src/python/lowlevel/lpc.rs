@@ -8,7 +8,7 @@ use crate::python::numpy_io::borrow_1d;
 
 /// LPC prediction coefficients returned by :func:`lpc_analysis` or
 /// :func:`levinson_durbin`.
-#[pyclass(module = "ruopus.lowlevel", name = "LpcCoefficients")]
+#[pyclass(skip_from_py_object, module = "ruopus.lowlevel", name = "LpcCoefficients")]
 #[derive(Clone)]
 pub struct LpcCoefficients {
     order: usize,
