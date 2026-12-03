@@ -510,10 +510,15 @@ pub(crate) fn packet_samples_48k(packet: &[u8]) -> Option<u64> {
     Some(per_frame * frames)
 }
 
+/// Audio pages end once they hold about one second of audio (48 000
+/// samples at 48 kHz), the page length RFC 7845 §6 suggests for seeking
+/// and streaming.
+pub(crate) const PAGE_DURATION_48K: u64 = 48_000;
+
 /// Writes a single-logical-stream Ogg Opus file (RFC 7845 §3 packet
 /// organization): ID header alone on the BOS page, comment header completing
 /// its own page, then audio packets with granule positions accumulated from
-/// their TOC durations.
+/// their TOC durations. Each audio page holds about one second of audio.
 ///
 /// Granule positions count decoded samples from zero, pre-skip included
 /// (RFC 7845 §4). To trim the end of the stream to the input length, close it
@@ -532,6 +537,7 @@ impl OggOpusWriter {
     pub fn new(head: &OpusHead, tags: &OpusTags, serial: u32) -> Self {
         let mut out = Vec::new();
         let mut pages = PageWriter::new(serial);
+        pages.set_page_duration(Some(PAGE_DURATION_48K));
         // Granule position must be zero on both header pages (RFC 7845 §4).
         pages.push(&mut out, &head.to_bytes(), 0, false);
         pages.flush(&mut out);

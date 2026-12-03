@@ -18,6 +18,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - Clippy denies `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo` and `unimplemented` outside tests (`[lints.clippy]` and `clippy.toml`). The examples return a `Result`, and the doc examples, README and `vs_libopus` bench use `?`
+- Ogg Opus writers end each audio page once it holds about one second of audio, as RFC 7845 §6 suggests for seeking and streaming. Before, pages filled to 255 segments (about 5 s of 20 ms packets). This applies to `OggOpusWriter`, `OggOpusStreamWriter`, `OggOpusStreamEncoder`, `try_encode_ogg_opus` and the Python encoders. `PageWriter::set_page_duration` sets the same limit for any codec
 
 ### Fixed
 

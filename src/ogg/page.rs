@@ -377,7 +377,8 @@ impl Iterator for PacketReader<'_> {
 /// Builds Ogg pages for one logical bitstream.
 ///
 /// Packets are appended with [`push`](Self::push); pages are emitted into an
-/// output buffer when full (255 segments) or when explicitly
+/// output buffer when full (255 segments), when they reach the
+/// [page duration](Self::set_page_duration) if one is set, or when explicitly
 /// [`flush`](Self::flush)ed. The writer maintains the sequence numbers and
 /// the continued/bos/eos flags.
 #[derive(Debug, Clone)]
@@ -395,6 +396,10 @@ pub struct PageWriter {
     continued: bool,
     /// The next emitted page is the first of the stream.
     first: bool,
+    /// End a page once its packets span this many granule units.
+    page_duration: Option<u64>,
+    /// Granule position of the last packet completed on an emitted page.
+    last_emitted_granule: u64,
 }
 
 impl PageWriter {
@@ -409,7 +414,28 @@ impl PageWriter {
             page_granule: NO_GRANULE,
             continued: false,
             first: true,
+            page_duration: None,
+            last_emitted_granule: 0,
         }
+    }
+
+    /// Sets how long a page may get, in granule units.
+    ///
+    /// With `Some(n)`, a page ends after the first packet that completes on
+    /// it at least `n` granule units past the last packet of the previous
+    /// page. Pages still end at 255 segments. With `None` (the default),
+    /// pages end only at 255 segments or on [`flush`](Self::flush).
+    ///
+    /// Granule units belong to the codec: for Opus they are 48 kHz samples,
+    /// so `Some(48_000)` gives pages of about one second (RFC 7845 §6).
+    pub const fn set_page_duration(&mut self, granules: Option<u64>) {
+        self.page_duration = granules;
+    }
+
+    /// The page duration set by [`set_page_duration`](Self::set_page_duration).
+    #[must_use]
+    pub const fn page_duration(&self) -> Option<u64> {
+        self.page_duration
     }
 
     /// Appends one packet, emitting full pages into `out` as needed.
@@ -446,8 +472,12 @@ impl PageWriter {
             }
         }
 
-        if end_of_stream && !self.segments.is_empty() {
-            self.emit(out, true);
+        let long_enough = granule_position != NO_GRANULE
+            && self
+                .page_duration
+                .is_some_and(|d| granule_position.saturating_sub(self.last_emitted_granule) >= d);
+        if !self.segments.is_empty() && (end_of_stream || long_enough) {
+            self.emit(out, end_of_stream);
         }
     }
 
@@ -490,6 +520,9 @@ impl PageWriter {
         let crc = crc::update(0, &out[header_start..]);
         out[crc_at..crc_at + 4].copy_from_slice(&crc.to_le_bytes());
 
+        if self.page_granule != NO_GRANULE {
+            self.last_emitted_granule = self.page_granule;
+        }
         self.sequence = self.sequence.wrapping_add(1);
         self.segments.clear();
         self.body.clear();

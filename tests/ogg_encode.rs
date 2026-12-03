@@ -248,3 +248,38 @@ fn stream_encoder_returns_write_errors() {
     enc.write(&signal(4800, 1)).expect("no page is full yet");
     assert!(matches!(enc.finish(), Err(OggStreamError::Io(_))));
 }
+
+/// The granule positions of the audio pages (all pages after the two
+/// header pages).
+fn audio_page_granules(file: &[u8]) -> Vec<u64> {
+    ruopus::ogg::PageReader::new(file)
+        .skip(2)
+        .map(|p| p.granule_position)
+        .collect()
+}
+
+#[test]
+fn audio_pages_hold_about_one_second() {
+    let pcm = signal(48_000 * 5 + 12_345, 2);
+    let whole = try_encode_ogg_opus(&pcm, 2, 64_000).unwrap();
+    let granules = audio_page_granules(&whole);
+    // 5.26 s of audio plus pre-skip: five full 1 s pages and a short last one.
+    assert_eq!(granules.len(), 6, "{granules:?}");
+    let mut previous = 0;
+    for (i, &g) in granules.iter().enumerate() {
+        let span = g - previous;
+        if i + 1 < granules.len() {
+            assert_eq!(span, 48_000, "page {i}: {granules:?}");
+        } else {
+            assert!(span <= 48_000, "last page: {granules:?}");
+        }
+        previous = g;
+    }
+
+    // The streamed form writes the same pages.
+    let mut enc = OggOpusStreamEncoder::new(Vec::new(), 2, &OggOpusEncodeOptions::default()).unwrap();
+    for piece in pcm.chunks(2 * 1234) {
+        enc.write(piece).unwrap();
+    }
+    assert_eq!(enc.finish().unwrap(), whole);
+}

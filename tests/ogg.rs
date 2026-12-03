@@ -419,3 +419,52 @@ fn decodes_a_surround_ogg_opus_file() {
     found.sort_unstable();
     assert_eq!(found, [60, 300, 500, 700, 1100, 1300], "per-channel sines");
 }
+
+#[test]
+fn page_writer_without_a_duration_fills_pages_to_255_segments() {
+    let mut out = Vec::new();
+    let mut writer = PageWriter::new(7);
+    assert_eq!(writer.page_duration(), None);
+    for i in 1..=300u64 {
+        writer.push(&mut out, &[0xAA; 100], i * 960, false);
+    }
+    writer.flush(&mut out);
+    let pages: Vec<_> = PageReader::new(&out).collect();
+    assert_eq!(pages[0].segments.len(), 255);
+    assert_eq!(pages.len(), 2);
+}
+
+#[test]
+fn page_writer_ends_a_page_once_it_spans_the_duration() {
+    let mut out = Vec::new();
+    let mut writer = PageWriter::new(7);
+    writer.set_page_duration(Some(48_000));
+    assert_eq!(writer.page_duration(), Some(48_000));
+    for i in 1..=120u64 {
+        writer.push(&mut out, &[0xAA; 100], i * 960, false);
+    }
+    writer.flush(&mut out);
+    let granules: Vec<u64> = PageReader::new(&out).map(|p| p.granule_position).collect();
+    assert_eq!(granules, [48_000, 96_000, 115_200]);
+    let packets: Vec<_> = PacketReader::new(&out, 7).collect();
+    assert_eq!(packets.len(), 120);
+}
+
+#[test]
+fn ogg_opus_writer_pages_hold_about_one_second() {
+    let head = OpusHead::try_family0(1, 120, 48_000).unwrap();
+    let tags = OpusTags {
+        vendor: b"t".to_vec(),
+        comments: Vec::new(),
+    };
+    let mut writer = OggOpusWriter::new(&head, &tags, 1);
+    // A 20 ms CELT fullband mono TOC (config 31) with a short payload.
+    let packet = [31 << 3, 1, 2, 3];
+    for _ in 0..149 {
+        writer.try_push(&packet, false).unwrap();
+    }
+    writer.try_push(&packet, true).unwrap();
+    let file = writer.finish();
+    let granules: Vec<u64> = PageReader::new(&file).skip(2).map(|p| p.granule_position).collect();
+    assert_eq!(granules, [48_000, 96_000, 144_000]);
+}

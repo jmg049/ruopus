@@ -14,8 +14,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::vec::Vec;
 
 use super::opus::{
-    AudioPacket, ChannelMapping, OPUS_HEAD_MAGIC, OggOpusError, OpusHead, OpusTags, check_final_granule,
-    packet_samples_48k, resolve_group,
+    AudioPacket, ChannelMapping, OPUS_HEAD_MAGIC, OggOpusError, OpusHead, OpusTags, PAGE_DURATION_48K,
+    check_final_granule, packet_samples_48k, resolve_group,
 };
 use super::page::{NO_GRANULE, OggError, OggPacket, PacketAssembler, Page, PageWriter, find_capture};
 use crate::decoder::{OggChannelDecoder, output_gain};
@@ -981,6 +981,7 @@ impl<W: Write> OggOpusStreamWriter<W> {
             granule: 0,
             finished: false,
         };
+        w.pages.set_page_duration(Some(PAGE_DURATION_48K));
         // Granule position must be zero on both header pages (RFC 7845 §4).
         w.pages.push(&mut w.scratch, &head.to_bytes(), 0, false);
         w.pages.flush(&mut w.scratch);
