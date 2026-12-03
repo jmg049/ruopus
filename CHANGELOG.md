@@ -32,6 +32,7 @@ All notable changes to this project will be documented in this file.
 - Python: `encode_ogg_opus` raises `ValueError` for a channel count other than 1 or 2, and `OpusDecoder.decode_lost` and `decode_fec` raise `ValueError` for a bad frame size. Both used to panic
 - `try_encode_ogg_opus` files decode to exactly the input length. Before, the output was padded to whole 20 ms packets, and an input that was a whole number of packets lost its last pre-skip samples. Granule positions now count from zero, as RFC 7845 requires, in `OggOpusWriter` and `OggOpusStreamWriter` too
 - Ogg packet reading drops the tail of a packet whose first page is lost, instead of returning that tail as a packet of its own
+- The Python type stubs pass `mypy.stubtest`: the generated `_ruopus/__init__.pyi` declares `__all__`, and `ruopus._ruopus.lowlevel` is importable under the name its stub uses. `python/tests/test_stub.py` runs the check when the wheel from `tools/build_python.py` is installed
 - The Python type stubs import `numpy` after the module docstring; `tools/build_python.py` used to put the import inside the docstring, so NumPy annotations did not resolve. It also adds `import os` and `import typing` when the stubs use them
 - The Python `decode_ogg_opus` docs and guide no longer say only mono and stereo files decode
 - Docs now match the code: the encoder complexity default is 10 (the Rust docs said 5), NumPy 1.22 is the minimum (the install guide said 1.24), and the Python wheels are built per Python version, not abi3 (a `pyproject.toml` comment said abi3)

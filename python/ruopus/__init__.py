@@ -25,7 +25,10 @@ from ._ruopus import lowlevel
 
 # Register the compiled `lowlevel` submodule under the public package's name
 # so `import ruopus.lowlevel` works, not just attribute access on `ruopus`.
+# The second name matches the stub layout (`_ruopus/lowlevel.pyi`), so type
+# checkers and `mypy.stubtest` can import the module the stub describes.
 _sys.modules[f"{__name__}.lowlevel"] = lowlevel
+_sys.modules[f"{__name__}._ruopus.lowlevel"] = lowlevel
 del _sys
 
 __all__ = [

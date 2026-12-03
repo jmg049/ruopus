@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
 import shutil
 import subprocess
 import sys
@@ -102,8 +103,21 @@ def patch_pyi(name: str, text: str) -> str:
         lines[first_import:first_import] = missing
     if name.endswith("/__init__.pyi") or name.endswith("__init__.pyi"):
         lines = [ln for ln in lines if ln.strip() != GETATTR_TAINT]
-        return "\n".join(lines).rstrip() + "\n" + EXCEPTION_STUB
+        text = "\n".join(lines).rstrip() + "\n" + EXCEPTION_STUB
+        return text + all_declaration(text)
     return "\n".join(lines).rstrip() + "\n"
+
+
+def all_declaration(text: str) -> str:
+    """An ``__all__`` listing the stub's top-level classes, functions and
+    submodules, matching the ``__all__`` PyO3 gives the extension module."""
+    names = set()
+    for line in text.splitlines():
+        match = re.match(r"(?:class|def) (\w+)", line) or re.match(r"from \. import (\w+) as \1$", line)
+        if match and not match.group(1).startswith("_"):
+            names.add(match.group(1))
+    body = "".join(f'    "{n}",\n' for n in sorted(names))
+    return f"\n__all__ = [\n{body}]\n"
 
 
 def record_line(arcname: str, data: bytes) -> str:
