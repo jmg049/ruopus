@@ -33,6 +33,8 @@ interfaces, so it embeds under any audio stack.
   (`tools/miri.sh`). No `portable_simd`, no inline asm.
 - Zero required dependencies. The default build adds one optional FFT crate for
   faster decoding; `default-features = false` is fully dependency-free.
+- Needs Rust 1.85 or newer. The default `spectrograms` feature (and the Python
+  bindings, which use it) need Rust 1.95, because the `spectrograms` crate does.
 
 ## Use
 

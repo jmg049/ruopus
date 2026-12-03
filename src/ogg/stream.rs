@@ -386,10 +386,10 @@ impl<R: Read> OggOpusStreamReader<R> {
     /// As [`next_packet`](Self::next_packet). The error is returned once.
     pub fn peek_packet(&mut self) -> Result<Option<&AudioPacket>, OggStreamError> {
         self.fill_queue();
-        if self.queue.is_empty()
-            && let Some(e) = self.pending_error.take()
-        {
-            return Err(e);
+        if self.queue.is_empty() {
+            if let Some(e) = self.pending_error.take() {
+                return Err(e);
+            }
         }
         Ok(self.queue.front())
     }
@@ -907,9 +907,7 @@ impl<R: Read + Seek> OggOpusStreamDecoder<R> {
     ///
     /// As [`seek`](Self::seek).
     pub fn seek_with_preroll(&mut self, frame: u64, preroll: u64) -> Result<(), OggStreamError> {
-        if let Some(duration) = self.duration()?
-            && frame > duration
-        {
+        if let Some(duration) = self.duration()?.filter(|&d| frame > d) {
             return Err(OggStreamError::SeekOutOfRange {
                 requested: frame,
                 duration,

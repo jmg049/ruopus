@@ -262,9 +262,7 @@ impl OpusDecoder {
             self.prev_mode
         };
         // SILK and hybrid concealment (the SILK half).
-        if matches!(mode, Some(Mode::SilkOnly | Mode::Hybrid))
-            && let Some(base_ctl) = self.last_silk_ctl
-        {
+        if let (Some(Mode::SilkOnly | Mode::Hybrid), Some(base_ctl)) = (mode, self.last_silk_ctl) {
             let mut done = 0usize;
             while done < frame_size {
                 let mut n = (frame_size - done).min(self.last_frame_size);

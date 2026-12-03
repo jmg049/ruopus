@@ -274,7 +274,7 @@ impl SilkEncoder {
         // packet skips its LBRR (the previous frame loses FEC), but the current
         // frames are still captured for the *next* packet to try.
         let mut have_lbrr = self.lbrr_prev.len() == n_frames;
-        if have_lbrr && let Some(cap) = max_bits {
+        if let (true, Some(cap)) = (have_lbrr, max_bits) {
             let lbrr_bits = {
                 let mut trial = enc.clone();
                 let mut ch_trial = self.ch.clone();
@@ -644,7 +644,7 @@ impl SilkStereoEncoder {
         // on a trial clone first and only carry it if it leaves the regular
         // frames at least half the budget. Otherwise skip this packet's LBRR.
         let mut have_lbrr = self.lbrr_prev.len() == n_frames;
-        if have_lbrr && let Some(cap) = max_bits {
+        if let (true, Some(cap)) = (have_lbrr, max_bits) {
             let lbrr_bits = {
                 let mut trial = enc.clone();
                 let mut mid_t = self.mid.clone();

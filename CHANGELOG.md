@@ -20,6 +20,8 @@ All notable changes to this project will be documented in this file.
 - Clippy denies `unwrap_used`, `expect_used`, `panic`, `unreachable`, `todo` and `unimplemented` outside tests (`[lints.clippy]` and `clippy.toml`). The examples return a `Result`, and the doc examples, README and `vs_libopus` bench use `?`
 - Ogg Opus writers end each audio page once it holds about one second of audio, as RFC 7845 §6 suggests for seeking and streaming. Before, pages filled to 255 segments (about 5 s of 20 ms packets). This applies to `OggOpusWriter`, `OggOpusStreamWriter`, `OggOpusStreamEncoder`, `try_encode_ogg_opus` and the Python encoders. `PageWriter::set_page_duration` sets the same limit for any codec
 
+- CI checks the crate with Rust 1.85, the declared `rust-version`, without the `spectrograms` feature, and for the `no_std` target. With `spectrograms` (a default feature, and needed for Python) the minimum is Rust 1.95, set by the `spectrograms` crate. CI also runs clippy with the `python` feature and checks the Python stubs with `mypy.stubtest`
+
 ### Fixed
 
 - The low-level CELT and SILK APIs no longer panic on bad arguments. `CeltEncoder::try_encode_frame` and `try_encode_frame_bw` return an error for a bad frame size, budget or band range. `CeltDecoder::try_decode_frame` and `try_decode_lost` return an error for a frame size other than 120, 240, 480 or 960. `SilkDecoder::try_decode`, `try_decode_fec` and `try_decode_lost` return an error when a control is out of range or asks for a second channel in the middle of a packet. `SilkDecoder::try_decode_lost` before any packet conceals from a fresh state. `quant_all_bands` codes mono when dual stereo is set without a second channel

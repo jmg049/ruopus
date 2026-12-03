@@ -320,14 +320,14 @@ fn carry_propagation_survives_ff_runs() {
     // (§5.1.1.2). The decode side must reproduce them bit-exactly.
     let mut enc = RangeEncoder::new(256);
     for i in 0..600u32 {
-        enc.encode_bit_logp(i.is_multiple_of(97), 8);
+        enc.encode_bit_logp(i % 97 == 0, 8);
     }
     let enc_rng = enc.range_size();
     let buf = enc.finalize().expect("within budget");
 
     let mut dec = RangeDecoder::new(&buf);
     for i in 0..600u32 {
-        assert_eq!(dec.decode_bit_logp(8), i.is_multiple_of(97), "bit {i}");
+        assert_eq!(dec.decode_bit_logp(8), i % 97 == 0, "bit {i}");
     }
     assert_eq!(dec.range_size(), enc_rng);
 }

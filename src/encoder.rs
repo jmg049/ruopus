@@ -891,9 +891,7 @@ impl OpusEncoder {
 
         // High-pass and (when forcing mono) downmix to the coded layout.
         let pcm = self.prepare_input(pcm);
-        let payload = if let Some(br) = self.target_bitrate
-            && !self.vbr
-        {
+        let payload = if let (Some(br), false) = (self.target_bitrate, self.vbr) {
             // CBR: a fixed byte count for this frame at the target rate
             // (bits = bitrate * samples / 48000; bytes = bits / 8), coded with
             // the CELT coder in its fill (CBR) mode.

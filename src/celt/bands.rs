@@ -588,9 +588,7 @@ fn quant_band(
     let n_b0 = n_b;
 
     // Reorganize samples in time order.
-    if b0_post > 1
-        && let Some(lb) = lowband_copy.as_mut()
-    {
+    if let (true, Some(lb)) = (b0_post > 1, lowband_copy.as_mut()) {
         deinterleave_hadamard(lb, n_b >> recombine, b0_post << recombine, long_blocks);
     }
 
