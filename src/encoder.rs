@@ -346,6 +346,10 @@ pub struct OpusEncoder {
     /// The mode of the last packet coded, for the state resets a decoder
     /// applies when the mode changes (RFC 6716 section 4.5).
     prev_mode: Option<ChosenMode>,
+    /// The last packet ended with a redundant CELT frame for a switch to
+    /// CELT, so the CELT state already matches what the decoder will
+    /// continue from, and the next CELT frame must not reset it.
+    celt_primed: bool,
 }
 
 impl OpusEncoder {
@@ -420,6 +424,7 @@ impl OpusEncoder {
             upsample,
             history: vec![0.0; HISTORY_FRAMES * channels],
             prev_mode: None,
+            celt_primed: false,
         })
     }
 
@@ -465,6 +470,7 @@ impl OpusEncoder {
         self.mode_music_smooth = 0.5;
         self.history = vec![0.0; HISTORY_FRAMES * self.coded_channels()];
         self.prev_mode = None;
+        self.celt_primed = false;
     }
 
     /// The configured number of channels (1 or 2).
@@ -915,6 +921,15 @@ impl OpusEncoder {
     /// (2.5/5 ms) are always CELT; the SILK-only sizes (40/60 ms) are always
     /// SILK; 10/20 ms is where the analysis decides.
     ///
+    /// A switch between CELT and SILK or hybrid is smooth: the packets on
+    /// both sides of it carry a short redundant CELT frame that the decoder
+    /// cross-fades with the SILK output (RFC 6716 section 4.5.1). To make
+    /// room for the one before a switch to CELT, the first frame chosen for
+    /// CELT is still coded in the old mode, and CELT starts one frame later,
+    /// as in the reference encoder. [`encode_silk`](Self::encode_silk) and
+    /// [`encode_hybrid`](Self::encode_hybrid) add the redundant frame for a
+    /// switch from CELT by themselves.
+    ///
     /// When no bandwidth is forced (see [`set_bandwidth`](Self::set_bandwidth) /
     /// [`set_auto_bandwidth`](Self::set_auto_bandwidth)), the coded bandwidth is
     /// chosen from the signal's spectral extent and the bitrate, capped by
@@ -1015,7 +1030,7 @@ impl OpusEncoder {
                             self.encode(pcm, max_bytes)
                         }
                     },
-                    ChosenMode::Celt => self.encode(pcm, max_bytes),
+                    ChosenMode::Celt => self.leave_for_celt(pcm, max_bytes, frame_ms, bw),
                 }
             },
             _ => return Err(EncodeError::InvalidFrameSize),
@@ -1024,6 +1039,38 @@ impl OpusEncoder {
             self.last_toc = toc;
         }
         Ok(packet)
+    }
+
+    /// Codes a frame `encode_auto` chose for CELT. Coming from SILK or
+    /// hybrid, the frame is still coded in that mode, ending with a redundant
+    /// CELT frame, and CELT starts with the next frame, as in the reference
+    /// encoder. The decoder then moves to CELT without a gap.
+    fn leave_for_celt(
+        &mut self,
+        pcm: &[f32],
+        max_bytes: usize,
+        frame_ms: usize,
+        bw: Bandwidth,
+    ) -> Result<Vec<u8>, EncodeError> {
+        if !self.celt_primed && self.redundancy_bytes(max_bytes, frame_ms) > 0 {
+            let wide = matches!(bw, Bandwidth::SuperWideBand | Bandwidth::FullBand);
+            let r = match self.prev_mode {
+                Some(ChosenMode::Hybrid) if wide => self.guarded(|enc| enc.encode_hybrid_inner(pcm, max_bytes, true)),
+                Some(ChosenMode::Silk) => {
+                    if wide && !self.bandwidth_forced {
+                        self.bandwidth = Bandwidth::WideBand;
+                    }
+                    let r = self.guarded(|enc| enc.encode_silk_inner(pcm, max_bytes, true));
+                    self.bandwidth = bw;
+                    r
+                },
+                _ => Err(EncodeError::InvalidFrameSize),
+            };
+            if r.is_ok() {
+                return r;
+            }
+        }
+        self.encode(pcm, max_bytes)
     }
 
     /// The range state after the last encoded packet (`OPUS_GET_FINAL_RANGE`).
@@ -1060,14 +1107,7 @@ impl OpusEncoder {
     /// per channel (120, 240, 480 or 960 samples at 48 kHz);
     /// [`EncodeError::InvalidBudget`] if `max_bytes` is outside `3..=1275`.
     pub fn encode(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
-        // A failed call leaves the input state as it was, so the frame can be
-        // coded again (by another mode, or with a larger budget).
-        let hp_mem = self.hp_mem;
-        let r = self.encode_celt_inner(pcm, max_bytes);
-        if r.is_err() {
-            self.hp_mem = hp_mem;
-        }
-        r
+        self.guarded(|enc| enc.encode_celt_inner(pcm, max_bytes))
     }
 
     fn encode_celt_inner(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
@@ -1116,6 +1156,7 @@ impl OpusEncoder {
         self.last_final_range = self.celt.final_range();
         self.push_history(&pcm);
         self.prev_mode = Some(ChosenMode::Celt);
+        self.celt_primed = false;
         let mut packet = Vec::with_capacity(payload.len() + 1);
         packet.push(toc);
         packet.extend_from_slice(&payload);
@@ -1137,17 +1178,10 @@ impl OpusEncoder {
     /// (per channel); [`EncodeError::InvalidBudget`] if the packet would
     /// exceed `max_bytes` (`3..=1275`).
     pub fn encode_silk(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
-        // A failed call leaves the input state as it was, so the frame can be
-        // coded again (by another mode, or with a larger budget).
-        let hp_mem = self.hp_mem;
-        let r = self.encode_silk_inner(pcm, max_bytes);
-        if r.is_err() {
-            self.hp_mem = hp_mem;
-        }
-        r
+        self.guarded(|enc| enc.encode_silk_inner(pcm, max_bytes, false))
     }
 
-    fn encode_silk_inner(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
+    fn encode_silk_inner(&mut self, pcm: &[f32], max_bytes: usize, to_celt: bool) -> Result<Vec<u8>, EncodeError> {
         if self.channels == 0 || pcm.len() % self.channels != 0 {
             return Err(EncodeError::InvalidFrameSize);
         }
@@ -1174,9 +1208,33 @@ impl OpusEncoder {
         // High-pass and (when forcing mono) downmix to the coded layout, then
         // hold the SILK input back so its delay matches CELT's.
         let prepared = self.prepare_input(pcm);
+
+        // A switch between CELT and SILK carries a redundant 5 ms CELT frame
+        // that the decoder cross-fades with the SILK output (RFC 6716
+        // section 4.5.1). From CELT, it is the start of this frame, coded with
+        // the CELT state the decoder still has, so it is coded before the
+        // mode switch.
+        let celt_to_silk = self.prev_mode == Some(ChosenMode::Celt) && frame_ms <= 20;
+        let red_bytes = if (celt_to_silk || to_celt) && frame_ms <= 20 {
+            self.redundancy_bytes(max_bytes, frame_ms)
+        } else {
+            0
+        };
+        let red_end = if internal_khz == 8 { 13 } else { 17 };
+        let mut redundant = None;
+        if celt_to_silk && red_bytes > 0 {
+            let five = (self.fs_hz as usize / 200 * self.coded_channels()).min(prepared.len());
+            redundant = Some(self.redundant_frame(&prepared[..five], red_bytes, red_end)?);
+        }
+
         self.switch_mode(ChosenMode::Silk);
         let held = self.held_back(&prepared, silk_hold_back(self.fs_hz, internal_khz));
         let pcm = held.as_slice();
+        // With a redundant frame, the SILK data goes in a range coder of its
+        // own that ends with the switch direction, and the frame follows it.
+        let main_bytes = max_bytes.saturating_sub(1 + red_bytes);
+        let with_red = red_bytes > 0 && main_bytes >= 3;
+        let main_cap = (main_bytes * 8).saturating_sub(1) as i32;
 
         let payload = if self.coded_channels() == 1 {
             let need_new = self
@@ -1200,10 +1258,18 @@ impl OpusEncoder {
             silk.set_inband_fec(self.use_inband_fec);
             silk.set_packet_loss_perc(i32::from(self.packet_loss_perc));
             let internal = resampler.process(pcm);
-            // Closed-loop rate control: fit the byte budget (less the TOC).
-            let p = silk.try_encode_capped(&internal, max_bytes - 1)?;
-            self.last_final_range = silk.final_range();
-            p
+            if with_red {
+                let mut enc = RangeEncoder::new(main_bytes);
+                silk.set_bit_limit(Some(main_cap));
+                let r = silk.try_encode_into(&mut enc, &internal, Some(main_cap));
+                silk.set_bit_limit(None);
+                r?;
+                end_silk_main(enc, celt_to_silk)?
+            } else {
+                // Closed-loop rate control: fit the byte budget (less the TOC).
+                let p = silk.try_encode_capped(&internal, max_bytes - 1)?;
+                (p, silk.final_range())
+            }
         } else {
             // Stereo: deinterleave, resample each channel, mid/side encode.
             let need_new = self
@@ -1230,17 +1296,39 @@ impl OpusEncoder {
             let rf: Vec<f32> = pcm.iter().skip(1).step_by(2).copied().collect();
             let li = rl.process(&lf);
             let ri = rr.process(&rf);
-            // Closed-loop rate control: fit the byte budget (less the TOC).
-            let p = silk.try_encode_capped(&li, &ri, max_bytes - 1)?;
-            self.last_final_range = silk.final_range();
-            p
+            if with_red {
+                let mut enc = RangeEncoder::new(main_bytes);
+                silk.set_bit_limit(Some(main_cap));
+                let r = silk.try_encode_into(&mut enc, &li, &ri, Some(main_cap));
+                silk.set_bit_limit(None);
+                r?;
+                end_silk_main(enc, celt_to_silk)?
+            } else {
+                // Closed-loop rate control: fit the byte budget (less the TOC).
+                let p = silk.try_encode_capped(&li, &ri, max_bytes - 1)?;
+                (p, silk.final_range())
+            }
         };
+        let (mut payload, mut final_range) = payload;
 
+        // To CELT: the last 5 ms of this frame, coded with a fresh CELT
+        // state that the next packet continues.
+        if to_celt && with_red {
+            redundant = Some(self.redundant_frame_into_celt(&prepared, red_bytes, red_end)?);
+        }
+        if with_red {
+            if let Some((frame, rng)) = redundant {
+                payload.extend_from_slice(&frame);
+                final_range ^= rng;
+            }
+        }
         if payload.len() + 1 > max_bytes {
             return Err(EncodeError::InvalidBudget);
         }
+        self.last_final_range = final_range;
         self.push_history(&prepared);
         self.prev_mode = Some(ChosenMode::Silk);
+        self.celt_primed = to_celt && with_red;
 
         let config = config_base + lm;
         let toc = (config << 3) | (u8::from(self.coded_channels() == 2) << 2); // code 0
@@ -1248,6 +1336,75 @@ impl OpusEncoder {
         packet.push(toc);
         packet.extend_from_slice(&payload);
         Ok(packet)
+    }
+
+    /// Runs one coder. A failed call leaves the input filter state as it
+    /// was, so the frame can be coded again (by another mode, or with a
+    /// larger budget).
+    fn guarded(
+        &mut self,
+        code: impl FnOnce(&mut Self) -> Result<Vec<u8>, EncodeError>,
+    ) -> Result<Vec<u8>, EncodeError> {
+        let hp_mem = self.hp_mem;
+        let r = code(self);
+        if r.is_err() {
+            self.hp_mem = hp_mem;
+        }
+        r
+    }
+
+    /// The size in bytes of the redundant 5 ms CELT frame a packet carries at
+    /// a switch between CELT and SILK or hybrid, or 0 when `max_bytes` cannot
+    /// spare enough for it to be worth sending. This is the reference
+    /// encoder's `compute_redundancy_bytes`.
+    fn redundancy_bytes(&self, max_bytes: usize, frame_ms: usize) -> usize {
+        let channels = self.coded_channels() as i64;
+        let frame_rate = 1000 / frame_ms.max(1) as i64;
+        let bitrate = self.target_bitrate.map_or(64_000, i64::from);
+        let base_bits = 40 * channels + 20;
+        let rate = (bitrate + base_bits * (200 - frame_rate)) * 3 / 2;
+        let available = max_bytes as i64 * 8 - 2 * base_bits;
+        let cap = (available * 240 / (240 + 48_000 / frame_rate) + base_bits) / 8;
+        let bytes = (rate / 1600).min(cap);
+        if bytes > 4 + 8 * channels {
+            bytes.min(257) as usize
+        } else {
+            0
+        }
+    }
+
+    /// Codes `pcm5` (5 ms of prepared input) as a CELT frame of exactly
+    /// `bytes` bytes covering bands `0..end`, with the current CELT state.
+    /// Returns the frame and its final range.
+    fn redundant_frame(&mut self, pcm5: &[f32], bytes: usize, end: usize) -> Result<(Vec<u8>, u32), EncodeError> {
+        // A fixed size: the decoder knows the frame's length, not its rate.
+        self.celt.set_target_bitrate(None);
+        let frame = self.celt.try_encode_frame_bw(pcm5, bytes, end);
+        self.celt.set_target_bitrate(self.target_bitrate);
+        Ok((frame?, self.celt.final_range()))
+    }
+
+    /// The redundant frame for a switch to CELT: the last 5 ms of `prepared`
+    /// coded with a fresh CELT state primed from the input before it, as a
+    /// decoder starts a fresh CELT decoder for it. The CELT state then
+    /// continues into the next (CELT) packet.
+    fn redundant_frame_into_celt(
+        &mut self,
+        prepared: &[f32],
+        bytes: usize,
+        end: usize,
+    ) -> Result<(Vec<u8>, u32), EncodeError> {
+        let ch = self.coded_channels();
+        let five = (self.fs_hz as usize / 200 * ch).min(prepared.len());
+        let split = prepared.len() - five;
+        let mut before = Vec::with_capacity(self.history.len() + split);
+        before.extend_from_slice(&self.history);
+        before.extend_from_slice(&prepared[..split]);
+        let keep = (HISTORY_FRAMES * ch).min(before.len());
+        let mut celt = self.new_celt(ch);
+        celt.prime_overlap(&before[before.len() - keep..]);
+        self.celt = celt;
+        self.redundant_frame(&prepared[split..], bytes, end)
     }
 
     /// `pcm` (prepared input at the coded channel count) held back by `hold`
@@ -1290,7 +1447,7 @@ impl OpusEncoder {
         if prev == mode {
             return;
         }
-        if mode != ChosenMode::Silk {
+        if mode != ChosenMode::Silk && !(mode == ChosenMode::Celt && self.celt_primed) {
             let ch = self.coded_channels();
             let mut celt = self.new_celt(ch);
             if self.history.len() == HISTORY_FRAMES * ch {
@@ -1324,17 +1481,10 @@ impl OpusEncoder {
     /// bandwidth is super-wideband or fullband; [`EncodeError::InvalidBudget`]
     /// if `max_bytes` is outside `3..=1275`.
     pub fn encode_hybrid(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
-        // A failed call leaves the input state as it was, so the frame can be
-        // coded again (by another mode, or with a larger budget).
-        let hp_mem = self.hp_mem;
-        let r = self.encode_hybrid_inner(pcm, max_bytes);
-        if r.is_err() {
-            self.hp_mem = hp_mem;
-        }
-        r
+        self.guarded(|enc| enc.encode_hybrid_inner(pcm, max_bytes, false))
     }
 
-    fn encode_hybrid_inner(&mut self, pcm: &[f32], max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
+    fn encode_hybrid_inner(&mut self, pcm: &[f32], max_bytes: usize, to_celt: bool) -> Result<Vec<u8>, EncodeError> {
         if self.channels == 0 || pcm.len() % self.channels != 0 {
             return Err(EncodeError::InvalidFrameSize);
         }
@@ -1359,7 +1509,22 @@ impl OpusEncoder {
         // use so the CELT high band always has room (`celt_floor`, scaled by
         // the number of high bands it codes).
         let target = self.target_bitrate.map_or(32_000, |b| b as i32);
-        let nb_bytes = self.hybrid_bytes(frame_ms, max_bytes);
+        // A switch from or to CELT carries a redundant 5 ms CELT frame after
+        // the main payload, which takes its bytes from the budget.
+        let celt_to_silk = self.prev_mode == Some(ChosenMode::Celt);
+        let mut red_bytes = if celt_to_silk || to_celt {
+            self.redundancy_bytes(max_bytes, frame_ms)
+        } else {
+            0
+        };
+        let mut nb_bytes = self.hybrid_bytes(frame_ms, max_bytes);
+        if red_bytes > 0 {
+            nb_bytes = nb_bytes.min(max_bytes.saturating_sub(1 + red_bytes));
+            if nb_bytes < 20 {
+                nb_bytes = self.hybrid_bytes(frame_ms, max_bytes);
+                red_bytes = 0;
+            }
+        }
         let swb = matches!(self.bandwidth, Bandwidth::SuperWideBand);
         let coded_ch = self.coded_channels();
         let silk_bps = compute_silk_rate_for_hybrid(target, swb, coded_ch as i32);
@@ -1373,6 +1538,13 @@ impl OpusEncoder {
         // codes the high band from this; SILK codes the low band from it held
         // back, so both bands have CELT's delay.
         let prepared = self.prepare_input(pcm);
+        // From CELT, the redundant frame is the start of this frame, coded
+        // with the CELT state the decoder still has, before the mode switch.
+        let mut redundant = None;
+        if celt_to_silk && red_bytes > 0 {
+            let five = (self.fs_hz as usize / 200 * coded_ch).min(prepared.len());
+            redundant = Some(self.redundant_frame(&prepared[..five], red_bytes, celt_end)?);
+        }
         self.switch_mode(ChosenMode::Hybrid);
         let held = self.held_back(&prepared, silk_hold_back(self.fs_hz, 16));
         let pcm = held.as_slice();
@@ -1441,10 +1613,17 @@ impl OpusEncoder {
             silk.try_encode_into(&mut enc, &li, &ri, Some((silk_cap * 8) as i32))?;
         }
 
-        // Redundancy flag (no redundant CELT frame), coded when there is room.
+        // The redundancy flag, coded when there is room; with a redundant
+        // frame, then the switch direction and the frame's size.
         let total_bits = (nb_bytes * 8) as u32;
+        let mut with_red = false;
         if enc.tell() + 37 <= total_bits {
-            enc.encode_bit_logp(false, 12);
+            with_red = red_bytes > 0;
+            enc.encode_bit_logp(with_red, 12);
+            if with_red {
+                enc.encode_bit_logp(celt_to_silk, 1);
+                enc.encode_uint((red_bytes - 2) as u32, 256);
+            }
         }
 
         // CELT high band into the same coder.
@@ -1454,9 +1633,21 @@ impl OpusEncoder {
         // CELT high band no room within `nb_bytes`; surface that as a budget
         // error rather than panicking (the hybrid SILK/CELT rate split is not
         // yet adaptive - see the encoder notes).
-        let payload = enc.finalize().map_err(|_| EncodeError::InvalidBudget)?;
+        let mut payload = enc.finalize().map_err(|_| EncodeError::InvalidBudget)?;
+        // To CELT: the last 5 ms of this frame, coded with a fresh CELT state
+        // that the next packet continues.
+        if to_celt && with_red {
+            redundant = Some(self.redundant_frame_into_celt(&prepared, red_bytes, celt_end)?);
+        }
+        if with_red {
+            if let Some((frame, rng)) = redundant {
+                payload.extend_from_slice(&frame);
+                self.last_final_range ^= rng;
+            }
+        }
         self.push_history(&prepared);
         self.prev_mode = Some(ChosenMode::Hybrid);
+        self.celt_primed = to_celt && with_red;
 
         let config = config_base + lm;
         let toc = (config << 3) | (u8::from(self.coded_channels() == 2) << 2); // code 0
@@ -1465,6 +1656,19 @@ impl OpusEncoder {
         packet.extend_from_slice(&payload);
         Ok(packet)
     }
+}
+
+/// Ends the range coder of a SILK-only packet that carries a redundant CELT
+/// frame: codes the switch direction (`celt_to_silk`), then trims the coder
+/// to the bytes it used. The decoder finds the redundant frame's size from
+/// what is left of the packet. Returns the payload and its final range.
+fn end_silk_main(mut enc: RangeEncoder, celt_to_silk: bool) -> Result<(Vec<u8>, u32), EncodeError> {
+    enc.encode_bit_logp(celt_to_silk, 1);
+    let used = (enc.tell() as usize).div_ceil(8);
+    let final_range = enc.range_size();
+    enc.try_shrink(used).map_err(|_| EncodeError::InvalidBudget)?;
+    let payload = enc.finalize().map_err(|_| EncodeError::InvalidBudget)?;
+    Ok((payload, final_range))
 }
 
 /// Encodes interleaved 48 kHz f32 PCM into a complete **Ogg Opus** file

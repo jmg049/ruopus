@@ -1,5 +1,7 @@
 //! Every mode has the same end-to-end delay, CELT's 120 samples at 48 kHz,
-//! so a stream that switches modes keeps its timing.
+//! so a stream that switches modes keeps its timing. Switches between CELT
+//! and SILK or hybrid carry a redundant CELT frame, so there is no gap at the
+//! switch either.
 
 #![allow(
     clippy::unwrap_used,
@@ -9,7 +11,7 @@
     reason = "tests may panic on failure"
 )]
 
-use ruopus::{Bandwidth, OpusDecoder, OpusEncoder};
+use ruopus::{Application, Bandwidth, OpusDecoder, OpusEncoder, Signal};
 
 const RATES: [u32; 5] = [8_000, 12_000, 16_000, 24_000, 48_000];
 
@@ -57,6 +59,55 @@ fn best_lag(input: &[f32], out: &[f32], range: core::ops::Range<usize>, lo: usiz
     best.0
 }
 
+/// The SNR in dB of `out` against `input` delayed by `delay`, over `range`.
+fn snr_db(input: &[f32], out: &[f32], delay: usize, range: core::ops::Range<usize>) -> f32 {
+    let (mut sig, mut err) = (1e-12f32, 1e-12f32);
+    for i in range {
+        let y = out.get(i + delay).copied().unwrap_or(0.0);
+        sig += input[i] * input[i];
+        err += (input[i] - y) * (input[i] - y);
+    }
+    10.0 * (sig / err).log10()
+}
+
+/// The frames where the mode letter in `modes` (one per 20 ms frame)
+/// changes, split into switches to CELT (`C`) and switches away from it.
+fn switches(modes: &[u8]) -> (Vec<usize>, Vec<usize>) {
+    let all = (1..modes.len()).filter(|&f| modes[f] != modes[f - 1]);
+    all.partition(|&f| modes[f] == b'C')
+}
+
+/// Compares the 5 ms pieces near the switches in `check` with the pieces
+/// near no switch at all (`all`), from the sixth frame on. Returns the worst
+/// SNR near a checked switch, the frame of that piece, and the 10th
+/// percentile SNR of the pieces away from every switch.
+fn switch_vs_rest(
+    input: &[f32],
+    out: &[f32],
+    delay: usize,
+    frame: usize,
+    check: &[usize],
+    all: &[usize],
+) -> (f32, f32, f32) {
+    let piece = frame / 4;
+    let near_any = |f: usize, list: &[usize]| list.iter().any(|&s| f + 1 >= s && f <= s);
+    let mut near = (f32::MAX, 0.0);
+    let mut rest = Vec::new();
+    for start in (5 * frame..input.len() - piece).step_by(piece) {
+        let snr = snr_db(input, out, delay, start..start + piece);
+        let f = start / frame;
+        if near_any(f, check) {
+            if snr < near.0 {
+                near = (snr, start as f32 / frame as f32);
+            }
+        } else if !near_any(f, all) {
+            rest.push(snr);
+        }
+    }
+    rest.sort_by(f32::total_cmp);
+    (near.0, near.1, rest[rest.len() / 10])
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Celt,
@@ -84,6 +135,7 @@ fn round_trip(fs: u32, pcm: &[f32], mode: impl Fn(usize) -> Mode) -> Vec<f32> {
         }
         .unwrap();
         out.extend(dec.decode_packet(&packet).unwrap());
+        assert_eq!(dec.final_range(), enc.final_range(), "fs={fs} frame {i} ({m:?})");
     }
     out
 }
@@ -140,6 +192,98 @@ fn switching_modes_keeps_the_timing() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Switching into SILK or hybrid from CELT carries a redundant CELT frame
+/// that bridges the switch. The pieces around it stay within 5 dB of the
+/// rest of the stream. They are not quite as good, because a switch from
+/// CELT resets SILK, and its first frame starts from nothing. Without the
+/// redundant frame they drop 12 dB or more.
+#[test]
+fn switching_from_celt_has_no_gap() {
+    for fs in RATES {
+        let delay = 120 / (48_000 / fs) as usize;
+        let frame = fs as usize / 50;
+        let pcm = voiced(fs, fs as usize * 2);
+        for &b in &modes(fs)[1..] {
+            // Ten CELT frames, then ten of `b`. Only the switches from CELT
+            // are checked: a direct `encode` call cannot announce a switch
+            // to CELT in the packet before it.
+            let pattern = |i: usize| if (i / 10) % 2 == 0 { Mode::Celt } else { b };
+            let out = round_trip(fs, &pcm, pattern);
+            let letters: Vec<u8> = (0..pcm.len() / frame)
+                .map(|i| if pattern(i) == Mode::Celt { b'C' } else { b'X' })
+                .collect();
+            let (to_celt, from_celt) = switches(&letters);
+            let all: Vec<usize> = to_celt.iter().chain(&from_celt).copied().collect();
+            let (near, at, rest) = switch_vs_rest(&pcm, &out, delay, frame, &from_celt, &all);
+            assert!(
+                near >= rest - 5.0,
+                "fs={fs} Celt/{b:?}: worst 5 ms SNR near a switch {near:.1} dB (frame {at:.2}), 10th percentile elsewhere {rest:.1} dB"
+            );
+        }
+    }
+}
+
+/// `encode_auto` switching between CELT (restricted low delay) and SILK or
+/// hybrid (a voice hint) puts redundant CELT frames on both sides of each
+/// switch. The pieces around a switch stay within 5 dB of the rest of the
+/// stream, and every packet decodes to the encoder's final range.
+#[test]
+fn encode_auto_switches_without_a_gap() {
+    let configs = [
+        (48_000u32, 32_000u32),
+        (48_000, 20_000),
+        (24_000, 32_000),
+        (16_000, 20_000),
+        (8_000, 20_000),
+    ];
+    for channels in [1usize, 2] {
+        for (fs, bitrate) in configs {
+            let delay = 120 / (48_000 / fs) as usize;
+            let frame = fs as usize / 50;
+            let pcm = voiced(fs, fs as usize * 2);
+            // Stereo: the right channel is the left one, a little quieter.
+            let interleaved: Vec<f32> = pcm
+                .iter()
+                .flat_map(|&v| [v, 0.8 * v].into_iter().take(channels))
+                .collect();
+            let mut enc = OpusEncoder::try_with_rate(fs, channels).unwrap();
+            enc.set_bitrate(Some(bitrate * channels as u32));
+            enc.set_signal(Signal::Voice);
+            enc.set_bandwidth(Bandwidth::FullBand);
+            let mut dec = OpusDecoder::try_with_rate(fs, channels).unwrap();
+            let mut out = Vec::with_capacity(pcm.len());
+            let mut modes = Vec::new();
+            for (i, f) in interleaved.chunks_exact(frame * channels).enumerate() {
+                enc.set_application(if (i / 10) % 2 == 0 {
+                    Application::Audio
+                } else {
+                    Application::RestrictedLowDelay
+                });
+                let packet = enc.encode_auto(f, 1275).unwrap();
+                modes.push(if packet[0] >> 3 >= 16 { b'C' } else { b'S' });
+                // Keep the left channel.
+                out.extend(dec.decode_packet(&packet).unwrap().into_iter().step_by(channels));
+                assert_eq!(
+                    dec.final_range(),
+                    enc.final_range(),
+                    "ch={channels} fs={fs} {bitrate} b/s frame {i}"
+                );
+            }
+            let (to_celt, from_celt) = switches(&modes);
+            assert!(
+                to_celt.len() + from_celt.len() >= 8,
+                "ch={channels} fs={fs} {bitrate} b/s: too few switches"
+            );
+            let all: Vec<usize> = to_celt.iter().chain(&from_celt).copied().collect();
+            let (near, at, rest) = switch_vs_rest(&pcm, &out, delay, frame, &all, &all);
+            assert!(
+                near >= rest - 5.0,
+                "ch={channels} fs={fs} {bitrate} b/s: worst 5 ms SNR near a switch {near:.1} dB (frame {at:.2}), 10th percentile elsewhere {rest:.1} dB"
+            );
         }
     }
 }
