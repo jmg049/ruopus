@@ -283,3 +283,96 @@ fn audio_pages_hold_about_one_second() {
     }
     assert_eq!(enc.finish().unwrap(), whole);
 }
+
+/// A writer that keeps what it is given, counts `flush` calls, and can fail
+/// one write after `fail_after` bytes.
+#[derive(Default)]
+struct RecordingWriter {
+    data: Vec<u8>,
+    flushes: usize,
+    fail_after: Option<usize>,
+}
+
+impl std::io::Write for RecordingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(limit) = self.fail_after {
+            let room = limit.saturating_sub(self.data.len());
+            if room == 0 {
+                self.fail_after = None;
+                return Err(std::io::Error::other("full"));
+            }
+            let n = room.min(buf.len());
+            self.data.extend_from_slice(&buf[..n]);
+            return Ok(n);
+        }
+        self.data.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flushes += 1;
+        Ok(())
+    }
+}
+
+/// The byte offsets where each Ogg page ends.
+fn page_ends(file: &[u8]) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut at = 0;
+    while at + 27 <= file.len() {
+        let segments = usize::from(file[at + 26]);
+        let body: usize = file[at + 27..at + 27 + segments].iter().map(|&s| usize::from(s)).sum();
+        at += 27 + segments + body;
+        ends.push(at);
+    }
+    ends
+}
+
+#[test]
+fn stream_encoder_flush_writes_full_pages_and_flushes_the_writer() {
+    let pcm = signal(48_000 * 3 + 777, 2);
+    let whole = try_encode_ogg_opus(&pcm, 2, 64_000).unwrap();
+
+    let mut enc = OggOpusStreamEncoder::new(RecordingWriter::default(), 2, &OggOpusEncodeOptions::default()).unwrap();
+    enc.write(&pcm[..2 * 48_000 * 2]).unwrap();
+    enc.flush().unwrap();
+    assert_eq!(enc.get_ref().flushes, 1);
+    let flushed = enc.get_ref().data.clone();
+    // What is written so far is the start of the final file and ends on a
+    // page boundary: the two header pages and two full 1 s audio pages.
+    assert_eq!(&whole[..flushed.len()], &flushed[..]);
+    assert_eq!(page_ends(&flushed).last(), Some(&flushed.len()));
+    assert_eq!(page_ends(&flushed).len(), 4);
+
+    // Flushing does not change the file.
+    enc.write(&pcm[2 * 48_000 * 2..]).unwrap();
+    enc.flush().unwrap();
+    assert_eq!(enc.finish().unwrap().data, whole);
+}
+
+#[test]
+fn stream_encoder_flush_writes_bytes_left_by_a_failed_write() {
+    let pcm = signal(48_000 * 3, 1);
+    let whole = try_encode_ogg_opus(&pcm, 1, 64_000).unwrap();
+    // Fail partway through the first audio page.
+    let headers = page_ends(&whole)[1];
+    let writer = RecordingWriter {
+        fail_after: Some(headers + 100),
+        ..RecordingWriter::default()
+    };
+    let mut enc = OggOpusStreamEncoder::new(writer, 1, &OggOpusEncodeOptions::default()).unwrap();
+    assert!(matches!(enc.write(&pcm), Err(OggStreamError::Io(_))));
+    // The writer works again: flush writes the rest of the page, with no
+    // bytes repeated or lost.
+    enc.flush().unwrap();
+    let flushed = enc.get_ref().data.clone();
+    assert_eq!(&whole[..flushed.len()], &flushed[..]);
+    assert_eq!(page_ends(&flushed).last(), Some(&flushed.len()));
+}
+
+#[test]
+fn stream_encoder_get_mut_reaches_the_writer() {
+    let mut enc = OggOpusStreamEncoder::new(RecordingWriter::default(), 1, &OggOpusEncodeOptions::default()).unwrap();
+    enc.get_mut().flushes = 10;
+    assert_eq!(enc.get_ref().flushes, 10);
+}

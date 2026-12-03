@@ -220,6 +220,31 @@ def test_encoder_writes_a_path_and_a_file_object(tmp_path):
     assert out.shape == pcm.shape
 
 
+def test_encoder_flush_writes_full_pages_and_flushes_the_file_object():
+    class Recorder(io.BytesIO):
+        flushes = 0
+
+        def flush(self):
+            self.flushes += 1
+            super().flush()
+
+    pcm = _signal(3 * 48000 + 77, 2)
+    buf = Recorder()
+    enc = OggOpusStreamEncoder(buf, 2)
+    enc.write(pcm[: 2 * 48000])
+    enc.flush()
+    assert buf.flushes == 1
+    whole = encode_ogg_opus(pcm, 2, 64000)
+    # The bytes so far start the final file; a flush does not change it.
+    assert whole.startswith(buf.getvalue())
+    assert len(buf.getvalue()) > 1000
+    enc.write(pcm[2 * 48000 :])
+    enc.finish()
+    assert buf.getvalue() == whole
+    with pytest.raises(ValueError):
+        enc.flush()
+
+
 def test_encoder_options_round_trip():
     pcm = _signal(10000, 1)
     enc = OggOpusStreamEncoder(

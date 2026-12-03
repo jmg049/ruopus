@@ -167,6 +167,35 @@ impl<W: Write> OggOpusStreamEncoder<W> {
         self.writer.get_ref()
     }
 
+    /// The underlying writer, for changes that do not write to it, such as
+    /// a setting on a socket. Bytes written through it land between pages
+    /// and break the file.
+    pub const fn get_mut(&mut self) -> &mut W {
+        self.writer.get_mut()
+    }
+
+    /// Writes every finished page, then flushes the underlying writer.
+    ///
+    /// After a flush, the underlying writer holds the start of the final
+    /// file, ending on a page boundary. Two things stay buffered until more
+    /// audio arrives or [`finish`](Self::finish) is called:
+    ///
+    /// - the page being filled, up to about one second of coded audio. Pages end once they hold about one second (RFC
+    ///   7845 §6); a flush does not end one early, so the pages are the same whether or not flushes are made.
+    /// - the samples of an incomplete 20 ms frame. Coding them now would need padding, and only the last page can trim
+    ///   padding.
+    ///
+    /// Pages are written as soon as they fill, so a flush only has page
+    /// bytes to write when an earlier write failed partway; it writes the
+    /// rest, with no byte repeated or lost.
+    ///
+    /// # Errors
+    ///
+    /// [`OggStreamError::Io`] when writing or flushing fails.
+    pub fn flush(&mut self) -> Result<(), OggStreamError> {
+        Ok(self.writer.flush()?)
+    }
+
     /// Takes interleaved 48 kHz samples, `channels()` per frame. Each full
     /// 20 ms frame is coded and written; the rest waits for the next call or
     /// for [`finish`](Self::finish).

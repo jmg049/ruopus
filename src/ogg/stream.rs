@@ -1062,11 +1062,49 @@ impl<W: Write> OggOpusStreamWriter<W> {
         &self.writer
     }
 
+    /// The underlying writer, for changes that do not write to it, such as
+    /// a setting on a socket. Bytes written through it land between pages
+    /// and break the file.
+    pub const fn get_mut(&mut self) -> &mut W {
+        &mut self.writer
+    }
+
+    /// Writes every finished page, then flushes the underlying writer.
+    ///
+    /// Pages are written as soon as they fill, so a flush only has page
+    /// bytes to write when an earlier write failed partway; it writes the
+    /// rest, with no byte repeated or lost. The page being filled is not
+    /// ended early: pages keep the same layout as when no flush is made.
+    /// After a flush, the underlying writer holds the start of the final
+    /// file up to the last full page.
+    ///
+    /// # Errors
+    ///
+    /// Any error from writing or flushing.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.write_scratch()?;
+        self.writer.flush()
+    }
+
+    /// Writes the bytes of finished pages. On an error, the bytes already
+    /// written are dropped and the rest are kept for the next try.
     fn write_scratch(&mut self) -> io::Result<()> {
-        if !self.scratch.is_empty() {
-            self.writer.write_all(&self.scratch)?;
-            self.scratch.clear();
+        let mut done = 0;
+        while done < self.scratch.len() {
+            match self.writer.write(&self.scratch[done..]) {
+                Ok(0) => {
+                    self.scratch.drain(..done);
+                    return Err(io::ErrorKind::WriteZero.into());
+                },
+                Ok(n) => done += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
+                Err(e) => {
+                    self.scratch.drain(..done);
+                    return Err(e);
+                },
+            }
         }
+        self.scratch.clear();
         Ok(())
     }
 }

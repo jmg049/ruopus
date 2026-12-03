@@ -630,6 +630,25 @@ impl OggOpusStreamEncoder {
         Ok(py.detach(|| enc.write(&pcm))?)
     }
 
+    /// Writes every finished page, then flushes the destination.
+    ///
+    /// Afterwards the destination holds the start of the final file, ending
+    /// on a page boundary. Up to about one second of coded audio (the page
+    /// being filled) and any samples short of a full 20 ms frame stay
+    /// buffered until more audio arrives or :meth:`finish` is called. A
+    /// flush does not change the bytes of the file.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     When the encoder is finished.
+    /// OSError
+    ///     When writing or flushing fails.
+    fn flush(&mut self, py: Python<'_>) -> PyResult<()> {
+        let enc = self.get()?;
+        Ok(py.detach(|| enc.flush())?)
+    }
+
     /// Codes the remaining samples, writes the last page and flushes.
     ///
     /// Returns
