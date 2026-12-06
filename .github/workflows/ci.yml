@@ -81,7 +81,7 @@ jobs:
           targets: thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@v2
       # A bare-metal target with no std proves the core crate is no_std + alloc
-      # clean (the cdylib/Python path needs std and is not built here).
+      # clean (the Python extension needs std and is not built here).
       - run: cargo build -p ruopus --no-default-features --features libm --target thumbv7em-none-eabihf
 
   conformance:

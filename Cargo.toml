@@ -39,10 +39,12 @@ python = ["std", "spectrograms", "dep:pyo3", "dep:numpy"]
 
 [lib]
 name = "ruopus"
-# `rlib` keeps the crate usable as a normal Rust library (benches, examples,
-# tests, downstream crates); `cdylib` is what maturin links into the Python
-# extension module. The cdylib only pulls Python symbols when `python` is on.
-crate-type = ["cdylib", "rlib"]
+# The crate builds as an `rlib` only. maturin asks for the Python extension's
+# `cdylib` itself (`cargo rustc --crate-type cdylib`). Listing `cdylib` here
+# made Cargo drop the hash from ruopus's output file names, so a dependent that
+# builds ruopus twice in one profile (with `panic = "abort"` for its binaries
+# and unwinding for its benches) wrote both builds to the same files.
+crate-type = ["rlib"]
 
 [dependencies]
 # Pure-Rust no_std float transcendentals; pulled in only by the `libm` feature.
