@@ -40,7 +40,7 @@ interfaces, so it embeds under any audio stack.
 
 ```toml
 [dependencies]
-ruopus = "0.1"
+ruopus = "0.2"
 ```
 
 ```rust
