@@ -198,10 +198,7 @@ impl<'a> Iterator for PageReader<'a> {
                 // Resync: scan for the next capture pattern.
                 Err(_) => {
                     let from = self.pos + 1;
-                    match find_capture(&self.data[from..]) {
-                        Some(off) => self.pos = from + off,
-                        None => return None,
-                    }
+                    self.pos = from + find_capture(&self.data[from..])?;
                 },
             }
         }

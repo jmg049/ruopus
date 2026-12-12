@@ -66,6 +66,7 @@ pub mod silk;
 mod simd;
 
 #[cfg(feature = "python")]
+#[allow(clippy::clone_on_copy, reason = "reported on code that PyO3's macros generate")]
 mod python;
 
 pub use packet::{Bandwidth, FrameSize, Mode, Packet, PacketError, Toc};

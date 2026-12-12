@@ -191,9 +191,7 @@ impl SilkChannelEncoder {
         self.prev_signal_type = TYPE_UNVOICED;
         self.ltp_corr = 0.0;
         self.first_frame_after_reset = true;
-        for v in &mut self.prev_input {
-            *v = 0;
-        }
+        self.prev_input.fill(0);
     }
 
     /// Encodes one frame of `input` (i16 PCM at the internal rate,

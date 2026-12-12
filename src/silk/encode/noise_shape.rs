@@ -332,15 +332,13 @@ pub(crate) fn noise_shape_analysis(
         * (1.0 + LOW_QUALITY_LOW_FREQ_SHAPING_DECR * (cfg.input_quality_bands_q15[0] as f32 * (1.0 / 32768.0) - 1.0));
     strength *= cfg.speech_activity_q8 as f32 * (1.0 / 256.0);
     let (mut lf_ma, mut lf_ar) = ([0.0f32; MAX_NB_SUBFR], [0.0f32; MAX_NB_SUBFR]);
-    let tilt;
-    if cfg.signal_type == TYPE_VOICED {
+    let tilt = if cfg.signal_type == TYPE_VOICED {
         for k in 0..cfg.nb_subfr {
             let b = 0.2 / cfg.fs_khz as f32 + 3.0 / cfg.pitch_l[k] as f32;
             lf_ma[k] = -1.0 + b;
             lf_ar[k] = 1.0 - b - b * strength;
         }
-        tilt =
-            -HP_NOISE_COEF - (1.0 - HP_NOISE_COEF) * HARM_HP_NOISE_COEF * cfg.speech_activity_q8 as f32 * (1.0 / 256.0);
+        -HP_NOISE_COEF - (1.0 - HP_NOISE_COEF) * HARM_HP_NOISE_COEF * cfg.speech_activity_q8 as f32 * (1.0 / 256.0)
     } else {
         let b = 1.3 / cfg.fs_khz as f32;
         lf_ma[0] = -1.0 + b;
@@ -349,8 +347,8 @@ pub(crate) fn noise_shape_analysis(
             lf_ma[k] = lf_ma[0];
             lf_ar[k] = lf_ar[0];
         }
-        tilt = -HP_NOISE_COEF;
-    }
+        -HP_NOISE_COEF
+    };
 
     // --- Harmonic shaping ---
     let harm_shape_gain = if cfg.signal_type == TYPE_VOICED {

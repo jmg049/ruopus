@@ -487,15 +487,14 @@ fn quant_partition(
                 x.fill(0.0);
                 0
             } else {
-                let cm;
-                match lowband {
+                let cm = match lowband {
                     None => {
                         // Noise-fill from the LCG.
                         for v in x.iter_mut() {
                             ctx.seed = celt_lcg_rand(ctx.seed);
                             *v = (ctx.seed as i32 >> 20) as f32;
                         }
-                        cm = cm_mask;
+                        cm_mask
                     },
                     Some(lb) => {
                         // Folded spectrum plus a small dither.
@@ -509,9 +508,9 @@ fn quant_partition(
                             };
                             *v = l + tmp;
                         }
-                        cm = fill;
+                        fill
                     },
-                }
+                };
                 renormalise_vector(x, gain);
                 cm
             }

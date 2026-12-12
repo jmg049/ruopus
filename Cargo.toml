@@ -114,6 +114,9 @@ undocumented_unsafe_blocks = "deny"
 missing_panics_doc = "warn"
 missing_errors_doc = "warn"
 must_use_candidate = "warn"
+# The codec loops index bands, channels and subframes the way the reference
+# decoder does, which keeps them comparable with it line by line.
+needless_range_loop = "allow"
 # No panics outside tests. clippy.toml allows unwrap, expect and panic in
 # #[test] functions and #[cfg(test)] modules; files under tests/ allow them
 # with a file-level attribute.
