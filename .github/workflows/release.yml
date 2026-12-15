@@ -80,6 +80,9 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
+      # The dev-dependency `opus` links the system libopus; without it, it builds an old copy
+      # that current CMake refuses.
+      - run: sudo apt-get update && sudo apt-get install -y libopus-dev pkg-config cmake
       - run: cargo test --features std
       - run: cargo test --no-default-features --features std
 

@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, ci-test]
   pull_request:
 
 env:
@@ -45,6 +45,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The dev-dependency `opus` links the system libopus; without it, it builds an old copy
+      # that current CMake refuses.
+      - run: sudo apt-get update && sudo apt-get install -y libopus-dev pkg-config cmake
       - name: test (default features)
         run: cargo test --features std
       - name: test (zero-dependency build)
@@ -68,6 +71,9 @@ jobs:
           key: msrv
       - name: Check the declared version matches
         run: grep -q "^rust-version = \"${MSRV_TOOLCHAIN%.0}\"" Cargo.toml
+      # The dev-dependency `opus` links the system libopus; without it, it builds an old copy
+      # that current CMake refuses.
+      - run: sudo apt-get update && sudo apt-get install -y libopus-dev pkg-config cmake
       - run: cargo check --lib --tests --examples --no-default-features --features std
       - run: cargo check -p ruopus --no-default-features --features libm --target thumbv7em-none-eabihf
 
@@ -91,6 +97,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The dev-dependency `opus` links the system libopus; without it, it builds an old copy
+      # that current CMake refuses.
+      - run: sudo apt-get update && sudo apt-get install -y libopus-dev pkg-config cmake
       - name: cache official test vectors (~121 MB, RFC 8251 set)
         id: vectors
         uses: actions/cache@v4
@@ -112,6 +121,9 @@ jobs:
         with:
           components: miri
       - uses: Swatinem/rust-cache@v2
+      # The dev-dependency `opus` links the system libopus; without it, it builds an old copy
+      # that current CMake refuses.
+      - run: sudo apt-get update && sudo apt-get install -y libopus-dev pkg-config cmake
       - run: tools/miri.sh
 
   bench:
