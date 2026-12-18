@@ -33,6 +33,7 @@ pub mod decoder;
 #[cfg(feature = "std")]
 pub mod encoder;
 pub mod energy;
+pub(crate) mod fft;
 pub mod laplace;
 pub mod mdct;
 pub mod modes;

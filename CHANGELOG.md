@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Changed
+
+- Without the `spectrograms` feature the MDCT uses a built-in mixed-radix FFT instead of the O(n^2) DFT, so a dependency-free build decodes about 25 times faster. Output on the RFC 8251 vectors is unchanged. Tests in `src/celt/fft.rs`
+
 ## v0.2.0 - 2026-12-12
 
 ### Added

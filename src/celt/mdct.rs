@@ -14,7 +14,7 @@
 //! complex FFT, and a post-rotation - the rotations and windowing are
 //! codec-specific and live here; the FFT is generic. It is isolated behind
 //! [`fft_forward`]/[`fft_inverse`] so a fast backend can replace the built-in
-//! O(n²) evaluation without touching codec logic. The `spectrograms`
+//! mixed-radix FFT (`fft.rs`) without touching codec logic. The `spectrograms`
 //! feature (default-on: decode speed is the point of a real-time codec)
 //! does exactly that, routing through the `spectrograms` crate's planned
 //! FFTs (this project's existing fast MDCT/FFT work); disabling it leaves
@@ -26,6 +26,8 @@
 //! bit-exact.
 
 use alloc::vec::Vec;
+
+use super::fft::FftPlan;
 
 #[cfg(not(feature = "std"))]
 use crate::float::FloatExt;
@@ -42,6 +44,8 @@ pub struct MdctLookup {
     /// sequential access - vectorisable without gather/reverse. Stored flat and
     /// interleaved: `[wr0, wi0, wr1, wi1, …]`.
     fwd_pre: [Vec<f32>; 4],
+    /// N/4-point complex FFT plans per shift (0..=3).
+    fft: [FftPlan; 4],
 }
 
 impl MdctLookup {
@@ -71,7 +75,9 @@ impl MdctLookup {
             v
         });
 
-        MdctLookup { n, trig, fwd_pre }
+        let fft = core::array::from_fn(|s| FftPlan::new((n >> s) >> 2));
+
+        MdctLookup { n, trig, fwd_pre, fft }
     }
 
     /// The family size `n`.
@@ -134,68 +140,40 @@ mod accel {
 
 /// Un-normalised inverse complex FFT: `out[n] = Σ_k in[k]·e^{+2πi kn/N}`.
 #[cfg(feature = "spectrograms")]
-fn fft_inverse(input: &[(f32, f32)], output: &mut [(f32, f32)]) {
+fn fft_inverse(plan: &FftPlan, input: &[(f32, f32)], output: &mut [(f32, f32)]) {
     if !accel::run(input, output, true, 1.0) {
-        dft_inverse(input, output);
+        plan.inverse(input, output);
     }
 }
 
 /// Forward complex FFT scaled by `1/N` (kiss_fft's forward convention in
 /// Opus): `out[k] = (1/N)·Σ_n in[n]·e^{-2πi kn/N}`.
 #[cfg(feature = "spectrograms")]
-fn fft_forward(input: &[(f32, f32)], output: &mut [(f32, f32)]) {
+fn fft_forward(plan: &FftPlan, input: &[(f32, f32)], output: &mut [(f32, f32)]) {
     if !accel::run(input, output, false, 1.0 / input.len() as f32) {
-        dft_forward(input, output);
+        builtin_forward(plan, input, output);
     }
 }
 
 /// Un-normalised inverse complex FFT: `out[n] = Σ_k in[k]·e^{+2πi kn/N}`.
 #[cfg(not(feature = "spectrograms"))]
-fn fft_inverse(input: &[(f32, f32)], output: &mut [(f32, f32)]) {
-    dft_inverse(input, output);
+fn fft_inverse(plan: &FftPlan, input: &[(f32, f32)], output: &mut [(f32, f32)]) {
+    plan.inverse(input, output);
 }
 
 /// Forward complex FFT scaled by `1/N` (kiss_fft's forward convention in
 /// Opus): `out[k] = (1/N)·Σ_n in[n]·e^{-2πi kn/N}`.
 #[cfg(not(feature = "spectrograms"))]
-fn fft_forward(input: &[(f32, f32)], output: &mut [(f32, f32)]) {
-    dft_forward(input, output);
+fn fft_forward(plan: &FftPlan, input: &[(f32, f32)], output: &mut [(f32, f32)]) {
+    builtin_forward(plan, input, output);
 }
 
-/// The built-in O(n²) evaluation of [`fft_inverse`]: the whole transform
-/// without the `spectrograms` feature, and the fallback with it.
-fn dft_inverse(input: &[(f32, f32)], output: &mut [(f32, f32)]) {
-    let n = input.len();
-    let step = 2.0 * core::f64::consts::PI / n as f64;
-    for (k, out) in output.iter_mut().enumerate() {
-        let mut re = 0.0f64;
-        let mut im = 0.0f64;
-        for (j, &(xr, xi)) in input.iter().enumerate() {
-            let phase = step * (k * j % n) as f64;
-            let (s, c) = phase.sin_cos();
-            re += f64::from(xr) * c - f64::from(xi) * s;
-            im += f64::from(xr) * s + f64::from(xi) * c;
-        }
-        *out = (re as f32, im as f32);
-    }
-}
-
-/// The built-in O(n²) evaluation of [`fft_forward`]: the whole transform
-/// without the `spectrograms` feature, and the fallback with it.
-fn dft_forward(input: &[(f32, f32)], output: &mut [(f32, f32)]) {
-    let n = input.len();
-    let step = 2.0 * core::f64::consts::PI / n as f64;
-    let scale = 1.0 / n as f64;
-    for (k, out) in output.iter_mut().enumerate() {
-        let mut re = 0.0f64;
-        let mut im = 0.0f64;
-        for (j, &(xr, xi)) in input.iter().enumerate() {
-            let phase = step * (k * j % n) as f64;
-            let (s, c) = phase.sin_cos();
-            re += f64::from(xr) * c + f64::from(xi) * s;
-            im += -f64::from(xr) * s + f64::from(xi) * c;
-        }
-        *out = ((re * scale) as f32, (im * scale) as f32);
+/// The built-in forward FFT with the `1/N` scaling of [`fft_forward`].
+fn builtin_forward(plan: &FftPlan, input: &[(f32, f32)], output: &mut [(f32, f32)]) {
+    plan.forward(input, output);
+    let scale = 1.0 / input.len() as f32;
+    for c in output.iter_mut().take(input.len()) {
+        *c = (c.0 * scale, c.1 * scale);
     }
 }
 
@@ -315,7 +293,7 @@ impl MdctLookup {
     /// into time samples. Writes `out[0 .. (overlap/2) + n/2]`; the first
     /// `overlap` samples are TDAC-mixed with the prior contents of `out`
     /// (the previous block's tail or the frame's history), using `window`
-    /// on both edges.
+    /// on both edges. `shift` is 0 to 3, one per CELT block size.
     pub fn backward(
         &self,
         input: &[f32],
@@ -352,7 +330,7 @@ impl MdctLookup {
         // Inverse N/4 complex FFT (un-normalised) into the output buffer.
         let mut time = take_c2();
         time.resize(n4, (0.0, 0.0));
-        fft_inverse(&f2, &mut time);
+        fft_inverse(&self.fft[shift], &f2, &mut time);
         for (i, &(re, im)) in time.iter().enumerate() {
             out[(overlap >> 1) + 2 * i] = re;
             out[(overlap >> 1) + 2 * i + 1] = im;
@@ -469,7 +447,7 @@ impl MdctLookup {
         // N/4 complex FFT (downscales by 4/N).
         let mut f2 = take_c2();
         f2.resize(n4, (0.0, 0.0));
-        fft_forward(&fc, &mut f2);
+        fft_forward(&self.fft[shift], &fc, &mut f2);
 
         // Post-rotate and interleave to the strided output.
         {
